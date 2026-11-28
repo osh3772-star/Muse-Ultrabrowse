@@ -27,6 +27,31 @@
 // environment — identical semantics to the old harness (agent-vault relies
 // on the daemon-start environment, e.g. AGENT_VAULT_VALUE).
 //
+// --- Trust model (explicit, 2026-11-29 — gap step S1) -------------------
+// 1. assertNotPasswordField() is a safety guard on the type()/typeText()
+//    input primitives ONLY; it is NOT an execution boundary. Scripts run
+//    in this process with evaluate() and raw cdp() access, so a script
+//    can set a password field's value via evaluate or dispatch raw CDP
+//    Input events without ever calling type()/typeText() — confirmed in
+//    the 2026-11-29 architecture re-verification. The guard exists to
+//    stop accidental/mistaken password typing through the sanctioned
+//    primitives, not to make arbitrary script execution safe.
+// 2. The ONLY sanctioned path for entering a password is
+//    vault-login.mjs (origin/HTTPS-gated, agent-vault backed). Any other
+//    script-side password entry is out-of-policy by procedure, even
+//    though the daemon cannot technically prevent it (see 1).
+// 3. When the daemon is launched wrapped by agent-vault
+//    (`vault.py use <entry> --via env -- ...`), AGENT_VAULT_VALUE is
+//    present in THIS daemon process's environment and is therefore
+//    visible to every script run in it. That exposure is structural:
+//    never log, print, or persist the value; scripts may only test its
+//    presence as a boolean.
+// 4. vault-login.mjs's origin gate accepts the --site host itself OR a
+//    subdomain of it (h === site || h.endsWith('.' + site)). That
+//    subdomain allowance is a deliberate design choice, scoped to the
+//    credential-owning site's own domain only — it never extends to a
+//    different registrable domain.
+//
 // Protocol (Unix socket, newline-delimited JSON):
 //   -> {type:"run", script:"..."}  <- {type:"out"|"err", text} ... {type:"done", code}
 //   -> {type:"status"}             <- {type:"status-result", ...} {type:"done", code:0}
