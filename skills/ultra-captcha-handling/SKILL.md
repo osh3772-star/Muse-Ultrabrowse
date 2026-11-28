@@ -23,7 +23,7 @@ const r = await p.challenge({ timeoutMs: 30000 });
 
 ## 절차
 
-1. 챌린지가 의심되는 페이지는 일반/lean 모드로 열고 `p.challenge()`를 호출한다. 탐지만 먼저 하려면 `{ wait: false }`.
+1. 챌린지가 의심되는 페이지도 `--fp` 모드로 열고 `p.challenge()`를 호출한다 (--fp 유지가 원칙 — 아래 "--fp 주의" 절). 탐지만 먼저 하려면 `{ wait: false }`.
 2. `passed: true`면 작업을 그대로 계속한다 — Turnstile과 Managed Challenge는 정상 세션에서 대기 중 자동 통과되는 경우가 많다.
 3. `passed: false`로 돌아오면 **그 자리에서 중단**한다. 체크박스 클릭, 이미지 풀이, 좌표 클릭 우회, 외부 솔버 사용 — 전부 금지. 같은 방식으로 재시도를 반복하지도 않는다.
 4. 사용자에게 보고하고(사이트·챌린지 종류·대기 시간), 체인의 다음 출구로 전환한다: L2 클라우드 브라우저(사용자 인계 가능) 또는 H255 agent-browser(사용자 본인 Chrome 세션). 전환 판단은 browser-chain 스킬과 해당 사이트 전용 스킬을 따른다.
@@ -41,4 +41,4 @@ const r = await p.challenge({ timeoutMs: 30000 });
 
 ## --fp 주의
 
-`--fp` 엄격 모드에서는 대상 호스트만 통과하므로 챌린지 호스트(`challenges.cloudflare.com`, `hcaptcha.com`, `www.google.com/recaptcha`)가 Fetch 가로채기에 막혀 **위젯 자체가 렌더링되지 않는다**. --fp에서 챌린지 자리가 비어 보이거나 `challenge()`가 `detected: false`를 돌려줘도 "챌린지 없음"이라는 뜻이 아니다 — 감지·대기가 필요하면 lean/일반 모드로 다시 열어 확인한다.
+`--fp` 엄격 모드에서는 대상 호스트만 통과하므로 챌린지 호스트(`challenges.cloudflare.com`, `hcaptcha.com`, `www.google.com/recaptcha`)가 Fetch 가로채기에 막혀 **위젯 자체가 렌더링되지 않는다**. --fp에서 챌린지 자리가 비어 보이거나 `challenge()`가 `detected: false`를 돌려줘도 "챌린지 없음"이라는 뜻이 아니다 — 그렇다고 감지·대기를 위해 `--fp`를 해제하거나 lean/일반 모드로 다시 열지 않는다. 위젯이 렌더링되지 않아 감지할 수 없으면 그 지점에서 멈추고, --fp 때문에 감지 불가라는 사실을 보고한 뒤 위 절차 4번(보고·출구 전환)으로 넘어간다. (2026-11-28 강화: 종전의 "lean/일반 모드로 다시 열어 확인한다"는 문구가 --fp 해제 로드의 근거로 쓰인 사고가 있어 삭제했다.)

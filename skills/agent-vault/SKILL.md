@@ -90,10 +90,11 @@ Ultra Browser의 `-f` 스크립트는 **데몬 프로세스 안에서** 실행�
 ```bash
 META=~/workspace/muse-ultra-browser-build/meta-muse-ultra
 $META/run.sh stop   # 기존 데몬 정지 (래핑 없이 떠 있으면 환경이 닿지 않는다)
-python3 ~/workspace/agent-vault/vault.py use <항목> --via env -- $META/run.sh open <로그인 페이지 URL>
+python3 ~/workspace/agent-vault/vault.py use <항목> --via env -- $META/run.sh open --fp <로그인 페이지 URL>
 # 이 첫 호출이 데몬을 볼트 자식으로 기동한다. 이후 -f 스크립트는 AGENT_VAULT_VALUE를 읽을 수 있다.
 ```
 
+- **--fp 원칙 (2026-11-28 강화)**: 로그인 플로도 --fp 유지가 원칙이다 (위 기동 커맨드의 `--fp` 적용 자체는 미실증이다). --fp 상태에서 로그인 상호작용(SSO 리다이렉트 등)이 불가능하면, --fp를 해제하거나 스크립트에서 Fetch 가로채기를 끄지 말고 **그 지점에서 멈추고 보고한다** (muse-ultra-browser 스킬의 --fp 강제 규칙).
 - 데몬 내 스크립트는 값을 `AGENT_VAULT_VALUE` 환경변수에서 읽는다. 존재 확인은 boolean으로만 하고, **값 자체를 출력·로그·파일에 남기는 코드는 절대 넣지 않는다.**
 - 값을 스크립트 파일에 직접 적는 것도 금지 — 스크립트는 항상 환경변수에서만 읽는다.
 - 연속 작업이면 래핑 기동한 호출에서 `run.sh keep`으로 데몬을 유지한다 (2FA 대기 때 필요).
