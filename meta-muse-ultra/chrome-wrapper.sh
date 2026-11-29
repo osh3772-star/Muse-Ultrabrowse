@@ -69,4 +69,12 @@ exec "$REAL_CHROME" "${PROXY_ARGS[@]}" \
   --use-angle=swiftshader \
   "--user-agent=$UA" \
   --lang=ko-KR \
+  --disable-background-networking \
+  --disable-component-update \
+  --disable-sync \
+  --no-pings \
+  --disable-domain-reliability \
+  --disable-breakpad \
+  --disable-default-apps \
+  --disable-component-extensions-with-background-pages \
   "${ARGS[@]}"

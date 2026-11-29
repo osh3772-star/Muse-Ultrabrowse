@@ -315,6 +315,15 @@ EOF
   check "chain auto-login retries the lane to ok" 'status=ok' "$COUT"
   check "chain auto-login path names vault-login" 'L1:vault-login' "$COUT"
   check "chain auto-login exit code is 0" 'rc=0' "rc=$CRC"
+  # --- pdf CLI (2026-11-29) ---
+  POUT=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 120 ./run.sh pdf "http://127.0.0.1:$PORT/public" "$T/out.pdf" --margin 10 --scale 0.9 2>/dev/null)
+  check "pdf prints a page to PDF" 'mode=pdf status=ok' "$POUT"
+  MAGIC=$(head -c 5 "$T/out.pdf" 2>/dev/null || echo none)
+  check "pdf output carries the %PDF- magic" '%PDF-' "$MAGIC"
+  POUT=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 120 ./run.sh pdf "http://127.0.0.1:9/nope" "$T/nope.pdf" 2>/dev/null)
+  check "pdf navigation failure is F-NET, not a PDF of the error page" 'code=F-NET' "$POUT"
+  (cd "$T" && ./run.sh pdf "http://127.0.0.1:$PORT/public" "$T/x.pdf" --bogus >/dev/null 2>&1); PRC=$?
+  check "pdf unknown option exits 2" 'rc=2' "rc=$PRC"
 fi
 
 echo "----"

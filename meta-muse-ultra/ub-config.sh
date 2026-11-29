@@ -125,4 +125,23 @@ ub_resolve_chrome() {
 }
 
 # Full version of a Chromium binary ("159.0.8154.6"); empty on failure.
-ub_chrome_full_version() { "$1" --version 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+){3}' | head -1; }
+ub_chrome_full_version() {
+  # Cached (2026-11-29, adopted from pickle-ultra-browser's cold-start
+  # cuts): the wrapper runs this on EVERY Chrome launch and a --version
+  # spawn costs ~70ms. The cache key is the binary's path|mtime:size, so
+  # a rebuilt/replaced binary misses and is re-asked; a failed answer is
+  # never cached.
+  local bin="$1" cdir cfile key cur v
+  cdir="${MUSE_ULTRA_STATE_DIR:-$HOME/.local/share/muse-ultra-browser}"
+  cfile="$cdir/chrome-version"
+  key="$bin|$(stat -c '%Y:%s' "$bin" 2>/dev/null || echo '?')"
+  if [ -f "$cfile" ]; then
+    cur=$(sed -n '2p' "$cfile" 2>/dev/null)
+    if [ "$cur" = "$key" ]; then sed -n '1p' "$cfile"; return 0; fi
+  fi
+  v=$("$bin" --version 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+){3}' | head -1)
+  [ -n "$v" ] || return 1
+  mkdir -p "$cdir" 2>/dev/null
+  printf '%s\n%s\n' "$v" "$key" > "$cfile.tmp-$$" 2>/dev/null && mv "$cfile.tmp-$$" "$cfile" 2>/dev/null
+  printf '%s\n' "$v"
+}

@@ -19,6 +19,10 @@
 #                          (see batch.sh; one exec, daemon started once)
 #   run.sh doctor [--smoke] — environment checks (see doctor.sh; --smoke boots
 #                          a throwaway daemon on temp dirs for an eval round-trip)
+#   run.sh pdf <url> <out.pdf> [--paper a4|letter|a3] [--landscape]
+#                          [--no-background] [--margin mm] [--scale n]
+#                          — print the page to PDF (see pdf.sh; first-party
+#                          Fetch policy, %PDF- magic is the success test)
 # open/read/js print a final structured line:
 #   %%CHAIN%% lane=L1 mode=<m> status=ok|fail code=<F-*|-> elapsed_s=<n> chars=<n> via=<full|viewport|->
 # The launcher auto-starts its daemon on the first real call; do NOT pre-wait
@@ -99,6 +103,7 @@ case "${1:-}" in
     exit 0 ;;
   doctor) shift; exec "$HERE/doctor.sh" "$@" ;;
   batch) shift; exec "$HERE/batch.sh" "$@" ;;
+  pdf) shift; exec "$HERE/pdf.sh" "$@" ;;
 esac
 
 START=$(date +%s.%N)

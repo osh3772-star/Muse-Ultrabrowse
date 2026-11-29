@@ -58,9 +58,9 @@
 //   -> {type:"stop"}               <- {type:"done", code:0} then daemon exits
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
-import { mkdirSync, writeFileSync, rmSync, openSync, existsSync, readdirSync, statSync, chmodSync } from 'node:fs';
+import { mkdirSync, writeFileSync, rmSync, openSync, existsSync, readdirSync, statSync, chmodSync, lstatSync, readlinkSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
-import { homedir } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import util from 'node:util';
 
 const STATE_DIR = process.env.MUSE_ULTRA_STATE_DIR || join(homedir(), '.local', 'share', 'muse-ultra-browser');
@@ -234,6 +234,29 @@ function onWsMessage(ev) {
   }
 }
 
+// A crashed Chrome leaves SingletonLock -> "<hostname>-<pid>" behind and
+// the next launch can refuse the profile. Clear it only when provably
+// stale: the target names another host, or its pid is dead on this host.
+// A live owner's lock is never touched. (2026-11-29, adopted from
+// pickle-ultra-browser's cold-start cuts.)
+function clearStaleSingletonLock() {
+  const lock = join(PROFILE, 'SingletonLock');
+  let target;
+  try { target = readlinkSync(lock); } catch { return; }
+  const m = String(target).match(/^(.*)-(\d+)$/);
+  let stale = false;
+  if (!m) stale = true;
+  else if (m[1] !== hostname()) stale = true;
+  else {
+    try { process.kill(Number(m[2]), 0); } catch (e) { stale = !e || e.code === 'ESRCH'; }
+  }
+  if (!stale) return;
+  for (const f of ['SingletonLock', 'SingletonCookie', 'SingletonSocket']) {
+    try { rmSync(join(PROFILE, f), { force: true }); } catch {}
+  }
+  try { writeSync(2, 'cdp-daemon: cleared stale SingletonLock (' + target + ')\n'); } catch {}
+}
+
 async function launchChrome() {
   // Fixed-ish port (never 0: Chrome reports navigator.webdriver=true on an
   // OS-assigned debugging port — same reasoning as ego-linux's launcher).
@@ -256,8 +279,21 @@ async function launchChrome() {
     ...(HEADLESS ? ['--headless=new', '--hide-scrollbars', '--window-size=1280,800'] : []),
     'about:blank',
   ];
+  clearStaleSingletonLock();
   const logFd = openSync(join(STATE_DIR, 'cdp-chrome.log'), 'a');
-  chromeProc = spawn(WRAPPER, args, { stdio: ['ignore', logFd, logFd], env: process.env });
+  chromeProc = spawn(WRAPPER, args, { stdio: ['ignore', logFd, 'pipe'], env: process.env });
+  // The DevTools endpoint is announced on stderr ("DevTools listening on
+  // ws://...") ahead of anything /json/version polling can see — parse it
+  // from a rolling tail (tee'd through to cdp-chrome.log) and keep the
+  // poll as fallback. (2026-11-29, adopted from pickle-ultra-browser.)
+  let stderrWsUrl = null;
+  let stderrTail = '';
+  chromeProc.stderr.on('data', (d) => {
+    try { writeSync(logFd, d); } catch {}
+    stderrTail = (stderrTail + d.toString()).slice(-8192);
+    const m = stderrTail.match(/DevTools listening on (ws:\/\/\S+)/);
+    if (m) stderrWsUrl = m[1];
+  });
   chromeProc.on('exit', () => {
     chromeProc = null; ws = null; readyPromise = null; sessions.clear(); spaces.clear();
     dlBehaviorSet = false; downloads.clear(); downloadLog.length = 0;
@@ -265,9 +301,10 @@ async function launchChrome() {
   });
   // Wait for the DevTools endpoint, then connect the browser-level socket.
   let ver = null;
-  for (let i = 0; i < 80 && !ver; i++) {
+  for (let i = 0; i < 200 && !ver; i++) {
+    if (stderrWsUrl) { ver = { webSocketDebuggerUrl: stderrWsUrl }; break; }
     try { const r = await fetch(`http://127.0.0.1:${chromePort}/json/version`); if (r.ok) ver = await r.json(); } catch {}
-    if (!ver) await new Promise(r => setTimeout(r, 250));
+    if (!ver) await new Promise(r => setTimeout(r, 100));
   }
   if (!ver) throw new Error('chrome devtools endpoint never came up (see cdp-chrome.log)');
   ws = new WebSocket(ver.webSocketDebuggerUrl);
@@ -1081,12 +1118,17 @@ class UBPage {
   // --- PDF + annotated screenshot (2026-11-27, Aside transplant ⑤) ---
   // pdf(opts): Page.printToPDF -> state downloads dir. Returns {path, bytes}.
   async pdf(opts = {}) {
-    const r = await this.cdp('Page.printToPDF', {
+    const params = {
       printBackground: opts.printBackground !== false,
       landscape: !!opts.landscape,
       paperWidth: Number(opts.paperWidth || 8.27),
       paperHeight: Number(opts.paperHeight || 11.69),
-    });
+    };
+    if (opts.scale) params.scale = Number(opts.scale);
+    for (const k of ['marginTop', 'marginBottom', 'marginLeft', 'marginRight']) {
+      if (opts[k] !== undefined && opts[k] !== null && opts[k] !== '') params[k] = Number(opts[k]);
+    }
+    const r = await this.cdp('Page.printToPDF', params);
     const buf = Buffer.from(r.data, 'base64');
     mkdirSync(DL_DIR, { recursive: true });
     const name = (opts.name || ('page-' + Date.now() + '.pdf')).replace(/[\\/:*?"<>|]/g, '_');
