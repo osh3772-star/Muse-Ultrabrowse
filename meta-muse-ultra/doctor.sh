@@ -191,6 +191,36 @@ else
   bad "vault-login" "vault-login.mjs missing or has a syntax error" 0
 fi
 
+# --- vault file permissions -------------------------------------------------------
+# The vault's protection is its file modes: key, encrypted entries and
+# meta.json must be owner-only (0600). A group/world-readable vault.key
+# makes the encryption decorative, so that case is CRITICAL (adopted from
+# pickle-ultra-browser's doctor audit, 11ebd44f); open entries/meta are a
+# plain FAIL. Modes are probed with stat, never defaulted — their audit
+# found a fallback default passing vaults whose modes could not be read.
+VAULT_DIR="$(dirname "${VAULT_PY:-$HOME/workspace/agent-vault/vault.py}")"
+if [ ! -d "$VAULT_DIR" ]; then
+  skip "vault-perms" "agent-vault not installed"
+elif [ ! -f "$VAULT_DIR/keys/vault.key" ]; then
+  skip "vault-perms" "vault not initialized yet (no keys/vault.key)"
+else
+  KEYOPEN=""; OPEN=""
+  KM=$(stat -c '%a' "$VAULT_DIR/keys/vault.key" 2>/dev/null || echo '?')
+  case "$KM" in 600|400) ;; *) KEYOPEN="keys/vault.key(${KM})" ;; esac
+  for f in "$VAULT_DIR/meta.json" "$VAULT_DIR"/entries/*.enc; do
+    [ -e "$f" ] || continue
+    M=$(stat -c '%a' "$f" 2>/dev/null || echo '?')
+    case "$M" in 600|400) ;; *) OPEN="$OPEN ${f##*/}($M)" ;; esac
+  done
+  if [ -n "$KEYOPEN" ]; then
+    bad "vault-perms" "vault.key must be owner-only (0600): $KEYOPEN — anyone who can read the key can decrypt every entry" 1
+  elif [ -n "$OPEN" ]; then
+    bad "vault-perms" "vault files must be owner-only (0600); open:$OPEN" 0
+  else
+    ok "vault-perms" "vault.key, entries and meta.json are owner-only"
+  fi
+fi
+
 # --- credential intake state -------------------------------------------------------
 # Reports the recorded intake path only (A sheet / B file); with path A it
 # also asks sheet-intake.py for the connector status line. No values are

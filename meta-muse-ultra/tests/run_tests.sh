@@ -209,6 +209,15 @@ printf '{"path":"B"}\n' > "$T/doctor-state/intake.json"
 DOUT=$(cd "$T" && env -u PYTHONNOUSERSITE MUSE_ULTRA_STATE_DIR="$T/doctor-state" MUSE_ULTRA_VAULT_PY="$T/vault2/vault.py" bash doctor.sh 2>/dev/null)
 check "doctor passes a runnable vault" 'PASS  vault-login' "$DOUT"
 check "doctor reports recorded intake path B" 'path B (file round-trip) recorded' "$DOUT"
+check "doctor passes owner-only vault files" 'PASS  vault-perms' "$DOUT"
+mkdir -p "$T/vault3/keys" "$T/vault3/entries"
+cp "$T/vault2/vault.py" "$T/vault3/vault.py"
+printf 'fake-key\n' > "$T/vault3/keys/vault.key"; chmod 644 "$T/vault3/keys/vault.key"
+printf '{}\n' > "$T/vault3/meta.json"; chmod 600 "$T/vault3/meta.json"
+printf 'fake\n' > "$T/vault3/entries/x.enc"; chmod 640 "$T/vault3/entries/x.enc"
+DOUT=$(cd "$T" && env -u PYTHONNOUSERSITE MUSE_ULTRA_STATE_DIR="$T/doctor-state" MUSE_ULTRA_VAULT_PY="$T/vault3/vault.py" bash doctor.sh 2>/dev/null)
+check "doctor fails a world-readable vault.key" 'FAIL  vault-perms' "$DOUT"
+check "doctor names the readable key as the critical problem" 'vault.key must be owner-only' "$DOUT"
 rm -f "$T/doctor-state/intake.json"
 DOUT=$(cd "$T" && MUSE_ULTRA_STATE_DIR="$T/doctor-state" MUSE_ULTRA_VAULT_PY="$T/broken-vault.py" bash doctor.sh 2>/dev/null)
 check "doctor fails a vault that dies on import" 'FAIL  vault-login' "$DOUT"
