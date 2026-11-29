@@ -178,6 +178,10 @@ EOF
   ( sleep 6; printf 'AB12' > "$ANS" ) &
   VOUT=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy MUSE_ULTRA_VAULT_PY="$T/vault/vault.py" timeout 180 node vault-login.mjs "http://127.0.0.1:$PORT/vaultcaptcha" localtest --site 127.0.0.1 --wait-answer-file "$ANS" --state-file "$STATE" --wait-timeout 90 2>/dev/null)
   check "vault-login CAPTCHA answer-file bridge logs in" '"status":"logged_in"' "$VOUT"
+  VOUT=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy MUSE_ULTRA_VAULT_PY="$T/vault/vault.py" timeout 120 node vault-login.mjs "http://127.0.0.1:$PORT/vaultcaptcha" localtest --site 127.0.0.1 2>/dev/null)
+  check "vault-login CAPTCHA handoff names next action" '"next_action":"captcha-answer"' "$VOUT"
+  check "vault-login CAPTCHA handoff is not completed" '"handoff_completed":false' "$VOUT"
+  check "chain F-DETECT carries handoff_completed=false" 'next_action=none handoff_completed=false' "$(cat "$T/chain.sh")"
   if [ -f "$ANS" ]; then AEX=present; else AEX=gone; fi
   check "vault-login consumes the answer file" 'gone' "$AEX"
   SM=$(stat -c '%a' "$STATE" 2>/dev/null || echo '?')

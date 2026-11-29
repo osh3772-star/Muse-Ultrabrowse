@@ -41,7 +41,7 @@ fin() { # lane status code path exitcode
   elif [ "$5" = "5" ]; then
     echo "%%CHAIN%% final lane=$1 status=$2 code=$3 path=$4 elapsed_s=$(elapsed) next_action=vault-login vault=$VAULT_ENTRY handoff_completed=false"
   elif [ "$3" = "F-DETECT" ]; then
-    echo "%%CHAIN%% final lane=$1 status=$2 code=$3 path=$4 elapsed_s=$(elapsed) next_action=none"
+    echo "%%CHAIN%% final lane=$1 status=$2 code=$3 path=$4 elapsed_s=$(elapsed) next_action=none handoff_completed=false"
   else
     echo "%%CHAIN%% final lane=$1 status=$2 code=$3 path=$4 elapsed_s=$(elapsed)"
   fi

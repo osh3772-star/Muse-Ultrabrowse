@@ -42,7 +42,7 @@ $META/chain.sh open <url>   # 렌더·JS·상호작용 필요 → L1
   `%%CHAIN%% final lane=L1 status=fail code=F-IP path=L0:F-IP>L1:F-IP elapsed_s=2.8`
 - 로그인 벽(F-AUTH)인데 agent-vault에 그 호스트의 항목이 있으면 **exit 5** → L2가 아니라 이 하네스의 `vault-login.mjs`로 계속한다 (2026-11-28 신설, 볼트 인식 라우팅)
   `%%CHAIN%% final lane=L1 status=fail code=F-AUTH path=L1:F-AUTH elapsed_s=… next_action=vault-login vault=<항목> handoff_completed=false`
-- 탐지기 자체가 실패하면(F-DETECT) **exit 1** + `next_action=none` — 페이지 판정이 아니므로 인계도 재시도도 하지 말고 도구 쪽을 먼저 본다.
+- 탐지기 자체가 실패하면(F-DETECT) **exit 1** + `next_action=none handoff_completed=false` — 페이지 판정이 아니므로 인계도 재시도도 하지 말고 도구 쪽을 먼저 본다. (2026-11-29 갭 S2: 다른 실패 분기와 동일하게 handoff_completed=false를 명시한다. vault-login의 캡차·인증 핸드오프 출력도 `next_action=captcha-answer|human-answer` + `handoff_completed:false`를 함께 낸다.)
 - `path=`에 레인별 결과가 전부 들어 있다. 보고는 이 줄로 만든다 (아래 포맷).
 
 ## 분류 (호출 전 1회만)

@@ -548,7 +548,7 @@ try {
       while (Date.now() < deadline) {
         const b64 = await p.screenshot();
         saveShot(b64);
-        writeState({ ok: false, status: kind, attempt, screenshot: CFG.shotPath, after });
+        writeState({ ok: false, status: kind, attempt, screenshot: CFG.shotPath, after, next_action: 'human-answer', handoff_completed: false });
         let ans = null;
         while (Date.now() < deadline) {
           if (fs.existsSync(CFG.absWaitAnswer)) {
@@ -586,8 +586,8 @@ try {
     if (!bridged) {
       password = '';
       const st = after.isCaptcha ? 'captcha_timeout' : 'verify_timeout';
-      writeState({ ok: false, status: st, screenshot: CFG.shotPath, after });
-      console.log(JSON.stringify({ ok: false, status: st, screenshot: CFG.shotPath, after: pubAfter(after) }));
+      writeState({ ok: false, status: st, screenshot: CFG.shotPath, after, next_action: 'human-answer', handoff_completed: false });
+      console.log(JSON.stringify({ ok: false, status: st, screenshot: CFG.shotPath, after: pubAfter(after), next_action: 'human-answer', handoff_completed: false }));
       return;
     }
     password = '';
@@ -604,8 +604,8 @@ try {
     keepForCaptcha = true;
     const b64 = await p.screenshot();
     saveShot(b64);
-    writeState({ ok: false, status: after.isCaptcha ? 'captcha' : 'verify', space: CFG.spaceName, screenshot: CFG.shotPath, after });
-    console.log(JSON.stringify({ ok: false, status: after.isCaptcha ? 'captcha' : 'verify', space: CFG.spaceName, screenshot: CFG.shotPath, beforeUrl: sanitizeUrl(fillResult.beforeUrl), after: pubAfter(after) }));
+    writeState({ ok: false, status: after.isCaptcha ? 'captcha' : 'verify', space: CFG.spaceName, screenshot: CFG.shotPath, after, next_action: 'captcha-answer', handoff_completed: false });
+    console.log(JSON.stringify({ ok: false, status: after.isCaptcha ? 'captcha' : 'verify', space: CFG.spaceName, screenshot: CFG.shotPath, beforeUrl: sanitizeUrl(fillResult.beforeUrl), after: pubAfter(after), next_action: 'captcha-answer', handoff_completed: false }));
     return;
   }
   const ok = !afterProblem(after.url, CFG.site) && !after.hasPasswordField && !/errorcode=/.test(after.url);
