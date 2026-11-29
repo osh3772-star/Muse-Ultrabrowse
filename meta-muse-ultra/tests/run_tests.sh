@@ -248,6 +248,31 @@ EOF
   check "vault-login consumes the answer file" 'gone' "$AEX"
   SM=$(stat -c '%a' "$STATE" 2>/dev/null || echo '?')
   check "vault-login state file is 0600" '600' "$SM"
+  # --- vault-login round 2 (2026-11-29): two-step, OTP, already-signed-in ---
+  VOUT=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy MUSE_ULTRA_VAULT_PY="$T/vault/vault.py" timeout 120 node vault-login.mjs "http://127.0.0.1:$PORT/vault2step" localtest --site 127.0.0.1 2>/dev/null)
+  check "vault-login two-step sign-in logs in" '"status":"logged_in"' "$VOUT"
+  VOUT=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy MUSE_ULTRA_VAULT_PY="$T/vault/vault.py" timeout 120 node vault-login.mjs "http://127.0.0.1:$PORT/vaulthome" localtest --site 127.0.0.1 2>/dev/null)
+  check "vault-login no-form page with a session is already_signed_in" '"status":"already_signed_in"' "$VOUT"
+  OTPF="$T/otp.txt"; printf '424242' > "$OTPF"; chmod 600 "$OTPF"
+  VOUT=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy MUSE_ULTRA_VAULT_PY="$T/vault/vault.py" timeout 120 node vault-login.mjs "http://127.0.0.1:$PORT/vaultotp" localtest --site 127.0.0.1 --otp-file "$OTPF" 2>/dev/null)
+  check "vault-login seeded OTP from file logs in" '"status":"logged_in"' "$VOUT"
+  if [ -f "$OTPF" ]; then OEX=present; else OEX=gone; fi
+  check "vault-login deletes the OTP file after reading" 'gone' "$OEX"
+  VOUT=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy MUSE_ULTRA_VAULT_PY="$T/vault/vault.py" timeout 120 node vault-login.mjs "http://127.0.0.1:$PORT/vaultotp" localtest --site 127.0.0.1 --otp 000000 2>/dev/null)
+  check "vault-login wrong OTP is verification_rejected" '"status":"verification_rejected"' "$VOUT"
+  OTPB="$T/otp-open.txt"; printf '424242' > "$OTPB"; chmod 644 "$OTPB"
+  VOUT=$(node "$T/vault-login.mjs" "http://127.0.0.1:$PORT/vaultotp" localtest --site 127.0.0.1 --otp-file "$OTPB" 2>/dev/null); VRC=$?
+  check "vault-login refuses a world-readable OTP file" 'otp_file_mode_open' "$VOUT"
+  check "vault-login OTP file refusal exit code is 2" 'rc=2' "rc=$VRC"
+  OTPS="$T/otp-link.txt"; ln -sf "$OTPB" "$OTPS"
+  VOUT=$(node "$T/vault-login.mjs" "http://127.0.0.1:$PORT/vaultotp" localtest --site 127.0.0.1 --otp-file "$OTPS" 2>/dev/null)
+  check "vault-login refuses a symlinked OTP file" 'otp_file_is_symlink' "$VOUT"
+  # --- chain UB_AUTO_LOGIN: F-AUTH -> vault-login -> retry lane ---
+  printf '{"localtest":{"purpose":"chain auto-login test","site":"127.0.0.1"}}\n' > "$T/chain-meta.json"
+  COUT=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy AGENT_VAULT_META="$T/chain-meta.json" MUSE_ULTRA_VAULT_PY="$T/vault/vault.py" UB_AUTO_LOGIN=1 timeout 240 ./chain.sh open "http://127.0.0.1:$PORT/cookielogin" 2>/dev/null); CRC=$?
+  check "chain auto-login retries the lane to ok" 'status=ok' "$COUT"
+  check "chain auto-login path names vault-login" 'L1:vault-login' "$COUT"
+  check "chain auto-login exit code is 0" 'rc=0' "rc=$CRC"
 fi
 
 echo "----"

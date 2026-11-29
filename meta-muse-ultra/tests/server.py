@@ -26,6 +26,31 @@ PAGES = {
    "document.getElementById('capgo').addEventListener('click',function(){"
    "if(document.getElementById('captcha').value==='AB12'){location.href='/vaultok';}"
    "else{document.body.insertAdjacentHTML('beforeend','<p>wrong captcha</p>');}});</script></body></html>"),
+ "/vault2step": (200, "<html><head><title>Sign in</title></head><body><h1>Sign in</h1>"
+   '<form id="idf"><input type="text" id="uid"><button type="submit">다음</button></form>'
+   '<div id="pwstep" style="display:none"><form id="pwf"><input type="password" id="upw"><button type="submit">로그인</button></form></div>'
+   "<script>document.getElementById('idf').addEventListener('submit',function(e){e.preventDefault();"
+   "if(document.getElementById('uid').value==='tester'){document.getElementById('idf').style.display='none';document.getElementById('pwstep').style.display='block';}"
+   "else{document.body.insertAdjacentHTML('beforeend','<p>unknown id</p>');}});"
+   "document.getElementById('pwf').addEventListener('submit',function(e){e.preventDefault();"
+   "if(document.getElementById('upw').value==='pw-1234'){location.href='/vaultok';}"
+   "else{document.body.insertAdjacentHTML('beforeend','<p>login failed</p>');}});</script></body></html>"),
+ "/vaultotp": (200, "<html><head><title>Sign in</title></head><body><h1>Sign in</h1>" + LOGIN_FORM +
+   '<div id="vfy" style="display:none"><p>인증번호를 입력하세요</p><input type="text" id="code"><button id="vfygo" type="button">확인</button></div>'
+   "<script>var lf=document.getElementById('lf');lf.addEventListener('submit',function(e){e.preventDefault();"
+   "var u=document.getElementById('uid').value,p=document.getElementById('upw').value;"
+   "if(u==='tester'&&p==='pw-1234'){lf.style.display='none';document.getElementById('vfy').style.display='block';}"
+   "else{document.body.insertAdjacentHTML('beforeend','<p>login failed</p>');}});"
+   "document.getElementById('vfygo').addEventListener('click',function(){"
+   "if(document.getElementById('code').value==='424242'){location.href='/vaultok';}"
+   "else{document.body.insertAdjacentHTML('beforeend','<p>wrong code</p>');}});</script></body></html>"),
+ "/vaulthome": (200, '<html><head><title>Dashboard</title></head><body><h1>Dashboard</h1><p>Your account overview.</p><a href="/logout">로그아웃</a></body></html>'),
+ "/cookielogin": (200, "<html><head><title>Sign in</title></head><body><h1>Sign in</h1>" + LOGIN_FORM +
+   "<script>if(document.cookie.indexOf('session=tester')>=0){document.body.innerHTML='<h1>Welcome tester</h1><p>You are logged in.</p><a href=\"/logout\">로그아웃</a>';}"
+   "else{document.getElementById('lf').addEventListener('submit',function(e){e.preventDefault();"
+   "var u=document.getElementById('uid').value,p=document.getElementById('upw').value;"
+   "if(u==='tester'&&p==='pw-1234'){document.cookie='session=tester; path=/';location.href='/cookielogin';}"
+   "else{document.body.insertAdjacentHTML('beforeend','<p>login failed</p>');}});}</script></body></html>"),
  "/guardpage": (200, '<html><head><title>Guard</title></head><body><input type="text" id="q"><input type="password" id="gpw"></body></html>'),
  "/longdoc": (200, f"<html><head><title>Understanding Cloudflare errors</title></head><body><h1>Error guide</h1><p>{LONG}</p></body></html>"),
  "/challenge": (200, "<html><head><title>Just a moment...</title></head><body><h1>Just a moment...</h1><p>Verifying you are human. This may take a few seconds. Please enable JavaScript and cookies to continue. Your browser will redirect you automatically once the verification is complete. Ray ID: abc123</p></body></html>"),

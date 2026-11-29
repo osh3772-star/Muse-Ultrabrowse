@@ -29,6 +29,20 @@ trap 'rm -f "$T0" "$T1"' EXIT
 field() { grep '^%%CHAIN%%' "$1" 2>/dev/null | tail -1 | sed -n "s/.* $2=\([^ ]*\).*/\1/p"; }
 body() { grep -v '^%%CHAIN%%' "$1"; }
 setcache() { python3 "$HERE/routecache.py" set "$DOMAIN" "$1" "$2" >/dev/null 2>&1; }
+# Auto vault-login (2026-11-29, adopted from pickle-ultra-browser): with
+# UB_AUTO_LOGIN=1 (alias MUSE_ULTRA_AUTO_LOGIN), an F-AUTH wall with a
+# vault entry is not just reported — chain runs vault-login itself and
+# retries the lane once. Success is vault-login's own positive judgement
+# (logged_in / already_signed_in); anything else falls through to the
+# exit-5 handoff unchanged. Opt-in: the default stays report-only.
+AUTO_LOGIN="${UB_AUTO_LOGIN:-${MUSE_ULTRA_AUTO_LOGIN:-0}}"
+try_auto_login() {
+  [ "$AUTO_LOGIN" = "1" ] && [ -n "$VAULT_ENTRY" ] || return 1
+  local out st
+  out=$(timeout "${UB_AUTO_LOGIN_TIMEOUT:-150}" node "$HERE/vault-login.mjs" "$URL" "$VAULT_ENTRY" --site "$DOMAIN" 2>/dev/null) || return 1
+  st=$(printf '%s' "$out" | sed -n 's/.*"status":"\([^"]*\)".*/\1/p' | head -1)
+  [ "$st" = "logged_in" ] || [ "$st" = "already_signed_in" ]
+}
 fin() { # lane status code path exitcode
   # Handoff contract (2026-11-27 audit fix, MUSE-010): exit 3 means "L2
   # handoff REQUIRED", never "L2 succeeded" — say so in the line itself.
@@ -66,6 +80,15 @@ if [ "$MODE" = "open" ]; then
     fin L1 fail F-DETECT "L1:F-DETECT" 1
   fi
   if [ "$CODE" = "F-AUTH" ] && [ -n "$VAULT_ENTRY" ]; then
+    if try_auto_login; then
+      "$HERE/run.sh" open "$URL" > "$T1" 2>/dev/null
+      ST=$(field "$T1" status); CODE=$(field "$T1" code)
+      if [ "$ST" = "ok" ]; then
+        setcache l1 ok
+        body "$T1"
+        fin L1 ok - "L1:F-AUTH>L1:vault-login>ok" 0
+      fi
+    fi
     setcache l1 F-AUTH
     fin L1 fail F-AUTH "L1:F-AUTH" 5
   fi
@@ -110,6 +133,15 @@ if [ "$CODE" = "F-DETECT" ]; then
   fin L1 fail F-DETECT "$PATHREC>L1:F-DETECT" 1
 fi
 if [ "$CODE" = "F-AUTH" ] && [ -n "$VAULT_ENTRY" ]; then
+  if try_auto_login; then
+    "$HERE/run.sh" read "$URL" > "$T1" 2>/dev/null
+    ST=$(field "$T1" status); CODE=$(field "$T1" code)
+    if [ "$ST" = "ok" ]; then
+      setcache l1 ok
+      body "$T1"
+      fin L1 ok - "$PATHREC>L1:F-AUTH>L1:vault-login>ok" 0
+    fi
+  fi
   setcache l1 F-AUTH
   fin L1 fail F-AUTH "$PATHREC>L1:F-AUTH" 5
 fi
