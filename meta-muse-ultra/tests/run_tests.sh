@@ -96,6 +96,26 @@ check "ratewin note leaves a live window" 'live' "$([ "$RW" -gt 0 ] && echo live
 python3 "$T/ratewin.py" ok ratetest.example
 check "ratewin ok clears the window" '0' "$(python3 "$T/ratewin.py" check ratetest.example)"
 
+# --- resend policy (2026-11-29): not-delivered vs response-lost ---
+. "$T/resend-policy.sh"
+printf 'cdp-client: connect daemon.sock failed (ECONNREFUSED)\n' > "$T/e-refused.txt"
+printf 'cdp-client: response-lost outcome_unknown=1 (daemon.sock closed before done)\n' > "$T/e-lost.txt"
+printf 'cdp-client: some other failure\n' > "$T/e-other.txt"
+check "resend rc 0 is done" 'done' "$(ub_resend_decision mutating 0 "$T/e-other.txt")"
+check "resend timeout is never resent" 'no-retry:timeout' "$(ub_resend_decision readonly 124 "$T/e-other.txt")"
+check "resend not-delivered retries any class" 'retry:not_delivered' "$(ub_resend_decision mutating 69 "$T/e-refused.txt")"
+check "resend lost response blocks a mutating resend" 'no-retry:outcome_unknown' "$(ub_resend_decision mutating 75 "$T/e-lost.txt")"
+check "resend lost response retries a readonly run" 'retry:readonly_lost' "$(ub_resend_decision readonly 75 "$T/e-lost.txt")"
+check "resend plain error is not resent" 'no-retry:error' "$(ub_resend_decision readonly 1 "$T/e-other.txt")"
+cp "$HERE/fake-daemon.mjs" "$T/fake-daemon.mjs"
+FS="$T/fakestate"; mkdir -p "$FS"
+(MUSE_ULTRA_STATE_DIR="$FS" node "$T/fake-daemon.mjs" >/dev/null 2>&1 &)
+sleep 1
+FOUT=$(printf 'console.log("x");\n' | MUSE_ULTRA_STATE_DIR="$FS" timeout 30 node "$T/cdp-client.mjs" 2>&1); FRC=$?
+check "client response-lost exits 75" 'rc=75' "rc=$FRC"
+check "client response-lost names outcome_unknown" 'outcome_unknown=1' "$FOUT"
+pkill -f "fake-daemon.mjs" 2>/dev/null || true
+
 # --- vault-match.py (metadata only) ---
 VMETA="$T/vault-meta.json"
 cat > "$VMETA" <<'EOF'

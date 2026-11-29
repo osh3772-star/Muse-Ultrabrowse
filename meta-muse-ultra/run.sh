@@ -104,7 +104,7 @@ esac
 START=$(date +%s.%N)
 elapsed() { awk -v s="$START" -v e="$(date +%s.%N)" 'BEGIN{printf "%.1f", e-s}'; }
 result_line() { # mode status code chars via
-  echo "%%CHAIN%% lane=L1 mode=$1 status=$2 code=$3 elapsed_s=$(elapsed) chars=$4 via=$5"
+  echo "%%CHAIN%% lane=L1 mode=$1 status=$2 code=$3 elapsed_s=$(elapsed) chars=$4 via=$5$RESEND_EXTRA"
 }
 detect_code() { # file chars -> prints F-IP|F-BOT|F-DETECT|- based on block markers
   # Corroboration (2026-11-27 audit fix, MUSE-001): a keyword alone does not
@@ -136,19 +136,32 @@ detect_code() { # file chars -> prints F-IP|F-BOT|F-DETECT|- based on block mark
   echo -
 }
 
-run_client() { # script-file -> runs the muse-ultra-browser client once, retrying
-  # exactly once when the daemon socket race hits (ECONNREFUSED while the daemon
-  # is still starting). The client prints that error on STDERR — the pre-2026-11-26
-  # retry grepped stdout only and never fired (measured: cold call F-NET in 5.6s).
-  # Client stderr is captured to a temp file and replayed to our stderr.
-  local infile="$1" errf rc=0
+. "$HERE/resend-policy.sh"
+RESEND_EXTRA=""
+run_client() { # script-file [class] -> runs the muse-ultra-browser client,
+  # retrying exactly once when resend-policy.sh says the retry cannot
+  # double the work. The historical case is the daemon socket race
+  # (ECONNREFUSED while the daemon is still starting — the request never
+  # arrived). The 2026-11-29 split adds the other end: a response lost
+  # after a MUTATING script is never resent (the script may already have
+  # run — outcome unknown, named in the verdict line), while a lost
+  # read-only run is resent once. Client stderr is captured to a temp
+  # file (the policy reads it) and replayed to our stderr.
+  local infile="$1" class="${2:-mutating}" errf rc=0 decision
   errf=$(mktemp /tmp/meta-muse-ultra-err-XXXXXX.txt)
   timeout $MUSE_ULTRA_TIMEOUT node "$HERE/cdp-client.mjs" < "$infile" 2> "$errf" || rc=$?
-  if [ $rc -ne 0 ] && grep -qiE 'daemon\.sock|ECONNREFUSED' "$errf" 2>/dev/null; then
-    sleep 1
-    rc=0
-    timeout $MUSE_ULTRA_TIMEOUT node "$HERE/cdp-client.mjs" < "$infile" 2> "$errf" || rc=$?
-  fi
+  decision=$(ub_resend_decision "$class" "$rc" "$errf")
+  case "$decision" in
+    retry:*)
+      sleep 1
+      rc=0
+      timeout $MUSE_ULTRA_TIMEOUT node "$HERE/cdp-client.mjs" < "$infile" 2> "$errf" || rc=$?
+      RESEND_EXTRA=" resent=1"
+      ;;
+    no-retry:outcome_unknown)
+      RESEND_EXTRA=" outcome_unknown=1"
+      ;;
+  esac
   [ -s "$errf" ] && cat "$errf" >&2
   rm -f "$errf"
   return $rc
@@ -368,7 +381,7 @@ $SETTLEBLOCK
 }
 EOF
     local rc=0
-    run_client "$TMPJS" > "$RAW" || rc=$?
+    run_client "$TMPJS" readonly > "$RAW" || rc=$?
     if [ $rc -eq 0 ]; then
       if [ "$LEAN" = "1" ]; then cp "$RAW" "$OUT";
       else python3 "$HERE/snaptrim.py" "$trim" < "$RAW" > "$OUT" || cp "$RAW" "$OUT"; fi

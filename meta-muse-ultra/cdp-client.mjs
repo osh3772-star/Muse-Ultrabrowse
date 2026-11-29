@@ -76,9 +76,33 @@ async function ensureDaemon() {
 
 async function sendAndStream(msg) {
   const sock = await tryConnect().catch(() => null);
-  if (!sock) throw new Error('cdp-client: connect daemon.sock failed (ECONNREFUSED)');
+  if (!sock) {
+    const e = new Error('cdp-client: connect daemon.sock failed (ECONNREFUSED)');
+    e.resendClass = 'not_delivered';
+    throw e;
+  }
   return new Promise((resolve, reject) => {
     let buf = '';
+    let sent = false;
+    let settled = false;
+    // Resend classification (2026-11-29, adopted from pickle-ultra-browser):
+    // a failure BEFORE the request was written is not_delivered — nothing
+    // ran, re-sending is safe. A failure AFTER the write but before the
+    // daemon's done message is response_lost — the script may already
+    // have executed, so the outcome is unknown. Before this, a daemon
+    // that closed the socket without replying left the promise pending
+    // forever and the caller learned nothing but its own timeout.
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      if (!sent) {
+        err.resendClass = 'not_delivered';
+      } else {
+        err.resendClass = 'response_lost';
+        err.message = 'response-lost outcome_unknown=1 (' + String((err && err.message) || err) + ')';
+      }
+      reject(err);
+    };
     sock.on('data', chunk => {
       buf += chunk;
       let nl;
@@ -88,11 +112,12 @@ async function sendAndStream(msg) {
         let m; try { m = JSON.parse(line); } catch { continue; }
         if (m.type === 'out') process.stdout.write(m.text);
         else if (m.type === 'err') process.stderr.write(m.text);
-        else if (m.type === 'done') { sock.end(); resolve(m.code); }
+        else if (m.type === 'done') { settled = true; sock.end(); resolve(m.code); }
       }
     });
-    sock.on('error', reject);
-    sock.write(JSON.stringify(msg) + '\n');
+    sock.on('error', fail);
+    sock.on('close', () => fail(new Error('daemon.sock closed before done')));
+    sock.write(JSON.stringify(msg) + '\n', () => { sent = true; });
   });
 }
 
@@ -121,5 +146,9 @@ try {
   }
 } catch (e) {
   console.error('cdp-client: ' + String(e && e.message || e));
+  // 69 = not delivered (safe to re-send), 75 = response lost (the script
+  // may already have run — outcome unknown). See resend-policy.sh.
+  if (e && e.resendClass === 'not_delivered') process.exit(69);
+  if (e && e.resendClass === 'response_lost') process.exit(75);
   process.exit(1);
 }
