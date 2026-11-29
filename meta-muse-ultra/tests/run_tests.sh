@@ -123,6 +123,48 @@ check "intake kept form holds no password values" 'clean' "$PWLEAK"
 case "$FORMAFTER" in *baduser*) USERKEPT=kept ;; *) USERKEPT=lost ;; esac
 check "intake kept form preserves the username" 'kept' "$USERKEPT"
 
+# --- sheet intake: --delete-sheet removes the file only when fully applied ---
+cat > "$T/fake-gws" <<'EOF'
+#!/usr/bin/env bash
+# Fake connector CLI for sheet-intake tests: sheets + drive, no network.
+MODE=$(cat "$FAKE_GWS_MODE_FILE" 2>/dev/null || echo filled)
+if [ "$1" = "sheets" ] && [ "$2" = "status" ]; then
+  printf '{"status":"connected"}\n'; exit 0
+fi
+if [ "$1" = "sheets" ] && [ "$2" = "+read" ]; then
+  if [ "$MODE" = "pending" ]; then
+    printf '{"values":[["site","username","password","entry","purpose"],["https://sheet.example/login","sheetuser","","sheetentry","t"]]}\n'
+  else
+    printf '{"values":[["site","username","password","entry","purpose"],["https://sheet.example/login","sheetuser","sheet-pw-1","sheetentry","t"]]}\n'
+  fi
+  exit 0
+fi
+if [ "$1" = "sheets" ]; then printf '{}\n'; exit 0; fi
+if [ "$1" = "drive" ] && [ "$2" = "files" ] && [ "$3" = "delete" ]; then
+  touch "$FAKE_GWS_DELETED_FILE"; exit 0
+fi
+exit 1
+EOF
+chmod +x "$T/fake-gws"
+export FAKE_GWS_MODE_FILE="$T/fake-gws-mode" FAKE_GWS_DELETED_FILE="$T/fake-gws-deleted"
+mkdir -p "$T/sheet-state"
+printf '{"path":"A","sheet_id":"fake-sheet-1","tab":"in"}\n' > "$T/sheet-state/intake.json"
+printf 'filled' > "$FAKE_GWS_MODE_FILE"; rm -f "$FAKE_GWS_DELETED_FILE"
+SOUT=$(UB_GWS_CLI="$T/fake-gws" MUSE_ULTRA_STATE_DIR="$T/sheet-state" python3 "$SRC/intake/sheet-intake.py" apply --vault-py "$T/vault2/vault.py" --delete-sheet 2>/dev/null)
+check "sheet intake stores the filled row" 'ok site=https://sheet.example/login cleared=yes' "$SOUT"
+check "sheet intake deletes the file when fully applied" 'sheet deleted=yes' "$SOUT"
+if [ -f "$FAKE_GWS_DELETED_FILE" ]; then DRES=deleted; else DRES=kept; fi
+check "sheet file delete reached Drive" 'deleted' "$DRES"
+case "$(cat "$T/sheet-state/intake.json")" in *fake-sheet-1*) CFGRES=kept ;; *) CFGRES=cleared ;; esac
+check "sheet config forgets the deleted sheet" 'cleared' "$CFGRES"
+printf '{"path":"A","sheet_id":"fake-sheet-2","tab":"in"}\n' > "$T/sheet-state/intake.json"
+printf 'pending' > "$FAKE_GWS_MODE_FILE"; rm -f "$FAKE_GWS_DELETED_FILE"
+SOUT=$(UB_GWS_CLI="$T/fake-gws" MUSE_ULTRA_STATE_DIR="$T/sheet-state" python3 "$SRC/intake/sheet-intake.py" apply --vault-py "$T/vault2/vault.py" --delete-sheet 2>/dev/null)
+check "sheet intake keeps the file while rows remain" 'sheet deleted=no reason=rows-remaining' "$SOUT"
+if [ -f "$FAKE_GWS_DELETED_FILE" ]; then DRES=deleted; else DRES=kept; fi
+check "sheet file survives with pending rows" 'kept' "$DRES"
+unset FAKE_GWS_MODE_FILE FAKE_GWS_DELETED_FILE
+
 # --- L1 (run.sh + daemon) ---
 if [ "${UB_TEST_SKIP_L1:-}" != "1" ]; then
   check "001 L1 long doc stays ok"        'status=ok'   "$(l1 longdoc)"

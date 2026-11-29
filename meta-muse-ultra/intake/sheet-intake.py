@@ -14,7 +14,13 @@ When connected:
          site/username/entry/purpose pre-filled and password blank.
   apply  reads the tab, stores each filled password in agent-vault over
          stdin, then clears exactly those password cells and reports
-         `ok site=<site> cleared=yes` per row.
+         `ok site=<site> cleared=yes` per row. With --delete-sheet, once
+         every row is stored and none is pending or failed, the
+         spreadsheet file itself is permanently deleted via Drive —
+         clearing a cell leaves the value in the sheet's version
+         history, deleting the file does not.
+  drop   permanently deletes the configured spreadsheet file without
+         applying (e.g. an intake sheet that is no longer wanted).
 
 Sheet layout (tab "in", columns A..E):
     site | username | password | entry | purpose
@@ -96,6 +102,36 @@ def guard():
         print("fallback=file reason=sheets-not-connected")
         return False
     return True
+
+
+def delete_sheet_file(sheet_id):
+    """Permanently delete the spreadsheet file via the Drive service.
+
+    Permanent delete (not trash) is the point: a trashed file keeps its
+    version history, which is exactly where a transferred password
+    would otherwise survive after its cell is cleared. Success is the
+    CLI's exit code — a delete response has no JSON body to parse.
+    """
+    cli = gws_cli()
+    if not cli:
+        return False
+    params = json.dumps({"fileId": sheet_id})
+    try:
+        proc = subprocess.run(
+            [cli, "drive", "files", "delete", "--params", params],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+def deletion_ready(stored, pending, failed):
+    """The sheet file may be deleted only when nothing is left behind:
+    at least one row was stored, and no row is pending or failed."""
+    return stored > 0 and pending == 0 and failed == 0
 
 
 def cmd_status(_args):
@@ -232,7 +268,38 @@ def cmd_apply(args):
     if failed:
         print(f"intake stored={stored} pending={pending} failed={failed} cleared=partial")
         return 1
+    if args.delete_sheet:
+        if deletion_ready(stored, pending, failed):
+            if delete_sheet_file(sheet_id):
+                cfg.pop("sheet_id", None)
+                cfg.pop("sheet_url", None)
+                ic.save_intake_config(cfg)
+                print("sheet deleted=yes")
+            else:
+                print("sheet deleted=no reason=delete-failed", file=sys.stderr)
+                print(f"intake stored={stored} pending={pending} failed=0 cleared=yes")
+                return 1
+        else:
+            print("sheet deleted=no reason=rows-remaining")
     print(f"intake stored={stored} pending={pending} failed=0 cleared=yes")
+    return 0
+
+
+def cmd_drop(_args):
+    if not guard():
+        return 2
+    cfg = ic.load_intake_config()
+    sheet_id = cfg.get("sheet_id")
+    if not sheet_id:
+        print("sheet deleted=no reason=no-sheet-configured")
+        return 1
+    if not delete_sheet_file(sheet_id):
+        print("sheet deleted=no reason=delete-failed")
+        return 1
+    cfg.pop("sheet_id", None)
+    cfg.pop("sheet_url", None)
+    ic.save_intake_config(cfg)
+    print("sheet deleted=yes")
     return 0
 
 
@@ -247,11 +314,16 @@ def main():
     a = sub.add_parser("apply")
     a.add_argument("--vault-py")
     a.add_argument("--force", action="store_true")
+    a.add_argument("--delete-sheet", action="store_true",
+                   help="permanently delete the sheet file once every row is stored")
+    sub.add_parser("drop")
     args = ap.parse_args()
     if args.cmd == "status":
         return cmd_status(args)
     if args.cmd == "setup":
         return cmd_setup(args)
+    if args.cmd == "drop":
+        return cmd_drop(args)
     return cmd_apply(args)
 
 

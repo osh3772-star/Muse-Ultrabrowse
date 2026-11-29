@@ -35,7 +35,7 @@ python3 ~/workspace/agent-vault/vault.py store <이름> --purpose "<용도>" < <
 
 사용자가 값을 직접 파일에 넣어두는 기존 방식에 더해, 에이전트가 폼을 만들어 건네는 왕복 절차가 있다. 도구는 `meta-muse-ultra/intake/`에 있다 (`intake.sh`, `make-form.py`, `apply-intake.py`, `sheet-intake.py`, 상세는 그 디렉터리의 README).
 
-**경로 판정은 설치 때 1회** — `intake.sh setup`이 시트 커넥터(`hatch_gws_cli sheets status`)를 확인해, `connected`일 때만 시트 경로(A)를 기록하고 아니면 파일 경로(B)로 기록한다. 순서는 항상 시트 우선 → 파일 폴백이며, 판정 결과는 상태 디렉터리의 `intake.json`에 남는다 (비밀값 없음). 이 VM은 시트 커넥터가 미연결이라 B가 기본이다.
+**경로 판정은 설치 때 1회** — `intake.sh setup`이 시트 커넥터(`hatch_gws_cli sheets status`)를 확인해, `connected`일 때만 시트 경로(A)를 기록하고 아니면 파일 경로(B)로 기록한다. 순서는 항상 시트 우선 → 파일 폴백이며, 판정 결과는 상태 디렉터리의 `intake.json`에 남는다 (비밀값 없음). 이 VM은 2026-11-29에 시트 커넥터가 연결돼 A가 가능해졌다 (그전까지는 B가 기본이었다).
 
 **파일 경로(B) 절차**:
 
@@ -43,7 +43,7 @@ python3 ~/workspace/agent-vault/vault.py store <이름> --purpose "<용도>" < <
 2. 사용자는 비밀번호 열만 채워 파일을 돌려준다. 채팅 본문에 값을 적게 하지 않는다.
 3. `intake.sh apply <폼> [--copy <사본>]` — 채워진 행만 `vault.py store`의 표준입력으로 저장하고, 성공한 행은 폼에서 즉시 값을 비우며, 전부 성공하면 폼과 사본을 파쇄·삭제한다. 보고는 행마다 `ok site=… cleared=yes`, 실패 행은 폼에 남아 재시도할 수 있다.
 
-**시트 경로(A) 절차** (커넥터 연결 시에만): `sheet-intake.py setup --spec spec.tsv`가 비공개 스프레드시트(탭 `in`)를 만들고 아이디까지 채워둔다. spec의 사이트·아이디는 볼트 목록(`list`)의 이름·용도와 로그인 대상에서 에이전트가 채운다. 사용자가 이미 만든 시트 링크를 건네면 `--sheet-id <링크>`로 그 시트를 채택할 수도 있다. 사용자는 비밀번호 열만 채우고, `sheet-intake.py apply`가 저장된 행의 비밀번호 셀만 지운다. 모든 하위 명령은 실행 전 커넥터 상태를 확인하고, 미연결이면 아무것도 바꾸지 않고 `fallback=file reason=sheets-not-connected`로 빠져 파일 경로로 내려간다.
+**시트 경로(A) 절차** (커넥터 연결 시에만): `sheet-intake.py setup --spec spec.tsv`가 비공개 스프레드시트(탭 `in`)를 만들고 아이디까지 채워둔다. spec의 사이트·아이디는 볼트 목록(`list`)의 이름·용도와 로그인 대상에서 에이전트가 채운다. 사용자가 이미 만든 시트 링크를 건네면 `--sheet-id <링크>`로 그 시트를 채택할 수도 있다. 사용자는 비밀번호 열만 채우고, `sheet-intake.py apply`가 저장된 행의 비밀번호 셀만 지운다. 셀만 지우면 값이 시트 버전 기록에 남으므로, 전 행 이관이 끝난 건은 `apply --delete-sheet`로 스프레드시트 파일 자체를 영구 삭제한다(휴지통 아님, 행이 남아 있으면 삭제하지 않음). 적용 없이 시트만 없앨 때는 `sheet-intake.py drop`. 모든 하위 명령은 실행 전 커넥터 상태를 확인하고, 미연결이면 아무것도 바꾸지 않고 `fallback=file reason=sheets-not-connected`로 빠져 파일 경로로 내려간다.
 
 어느 경로든 값은 표준입력으로만 볼트에 들어가고, 출력·로그·명령행 인자 어디에도 남지 않는다.
 
