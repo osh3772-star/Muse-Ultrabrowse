@@ -165,6 +165,26 @@ if [ -f "$FAKE_GWS_DELETED_FILE" ]; then DRES=deleted; else DRES=kept; fi
 check "sheet file survives with pending rows" 'kept' "$DRES"
 unset FAKE_GWS_MODE_FILE FAKE_GWS_DELETED_FILE
 
+# --- doctor: vault runnability probe + intake state line ---
+cp -r "$SRC/intake" "$T/intake"
+mkdir -p "$T/doctor-state"
+cat > "$T/broken-vault.py" <<'EOF'
+import sys
+print("ModuleNotFoundError: No module named 'cryptography'", file=sys.stderr)
+sys.exit(1)
+EOF
+printf '{"path":"B"}\n' > "$T/doctor-state/intake.json"
+DOUT=$(cd "$T" && env -u PYTHONNOUSERSITE MUSE_ULTRA_STATE_DIR="$T/doctor-state" MUSE_ULTRA_VAULT_PY="$T/vault2/vault.py" bash doctor.sh 2>/dev/null)
+check "doctor passes a runnable vault" 'PASS  vault-login' "$DOUT"
+check "doctor reports recorded intake path B" 'path B (file round-trip) recorded' "$DOUT"
+rm -f "$T/doctor-state/intake.json"
+DOUT=$(cd "$T" && MUSE_ULTRA_STATE_DIR="$T/doctor-state" MUSE_ULTRA_VAULT_PY="$T/broken-vault.py" bash doctor.sh 2>/dev/null)
+check "doctor fails a vault that dies on import" 'FAIL  vault-login' "$DOUT"
+check "doctor names the import failure" 'not runnable' "$DOUT"
+check "doctor skips intake before setup" 'SKIP  intake' "$DOUT"
+DOUT=$(cd "$T" && MUSE_ULTRA_STATE_DIR="$T/doctor-state" MUSE_ULTRA_VAULT_PY="$T/no-vault.py" bash doctor.sh 2>/dev/null)
+check "doctor skips a missing vault" 'SKIP  vault-login' "$DOUT"
+
 # --- L1 (run.sh + daemon) ---
 if [ "${UB_TEST_SKIP_L1:-}" != "1" ]; then
   check "001 L1 long doc stays ok"        'status=ok'   "$(l1 longdoc)"

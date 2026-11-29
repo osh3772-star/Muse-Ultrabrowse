@@ -84,6 +84,7 @@ chmod +x *.sh
 node --version                    # ≥ 22 여야 한다
 npx playwright install chromium   # Chromium 본체
 python3 --version
+python3 -c 'import cryptography'  # agent-vault용 — 실패하면 사전 요건 표의 해당 행 참조
 curl --version
 ```
 
@@ -159,6 +160,20 @@ cd ~/workspace/muse-ultra-browser-build/meta-muse-ultra
 
 로그인 값을 채팅으로 받지 않기 위한 인입 경로를 설치와 한 세트로 세팅한다.
 
+먼저 볼트 도구를 정위치에 둔다. doctor와 vault-login이 보는 경로는
+`~/workspace/agent-vault/vault.py`이며, 빌드 폴더 안에만 있으면 없는 것으로
+취급된다.
+
+```bash
+cp -r ~/workspace/muse-ultra-browser-build/agent-vault ~/workspace/agent-vault
+python3 ~/workspace/agent-vault/vault.py init   # 초기화돼 있지 않을 때만
+```
+
+이미 `~/workspace/agent-vault`가 있고 항목이 들어 있으면 덮어쓰지 않는다 —
+도구 파일(`vault.py`)만 갱신하고 저장된 항목과 키는 보존한다.
+
+이어서 인입 경로를 판정·기록한다.
+
 ```bash
 cd ~/workspace/muse-ultra-browser-build/meta-muse-ultra/intake
 ./intake.sh setup
@@ -166,7 +181,8 @@ cd ~/workspace/muse-ultra-browser-build/meta-muse-ultra/intake
 
 - 판정은 시트 우선 → 파일 폴백이다. 시트 커넥터(`hatch_gws_cli sheets status`)가 `connected`면 비공개 구글 시트 경로(A), 아니면 파일 왕복 경로(B)로 기록된다. 미연결이면 시트 경로는 가드로 막혀 동작하지 않는다.
 - 판정 결과는 상태 디렉터리의 `intake.json`에 남는다 (비밀값 없음). `./intake.sh path`로 확인할 수 있다.
-- 볼트 초기화(`vault.py init`)가 안 돼 있으면 이 단계에서 함께 한다. 실제 폼·시트 행은 로그인이 필요한 사이트가 정해질 때 spec으로 만든다 — 절차 상세는 agent-vault 스킬의 "폼 기반 인입" 절과 `intake/README.md`를 따른다.
+- 실제 폼·시트 행은 로그인이 필요한 사이트가 정해질 때 spec으로 만든다 — 절차 상세는 agent-vault 스킬의 "폼 기반 인입" 절과 `intake/README.md`를 따른다.
+- 세팅 후 `./doctor.sh`를 다시 돌려 vault-login(볼트 실행 가능 여부)과 intake(기록된 경로) 항목이 PASS인지 확인한다.
 - 이 단계에서 에이전트가 하는 일은 경로 판정과 초기화뿐이다. 비밀번호 같은 값 자체는 어떤 단계에서도 에이전트를 거치지 않는다 — 사용자가 폼 파일이나 시트에 직접 넣고, 볼트에 저장된 뒤 원본은 파쇄된다.
 
 ### 9. 결과 보고
@@ -184,6 +200,7 @@ cd ~/workspace/muse-ultra-browser-build/meta-muse-ultra/intake
 | Node.js | ≥ 22 | CDP 데몬·클라이언트 실행 (Node 22 내장 전역 WebSocket 등 사용) |
 | Chromium | Chrome for Testing 159 (Playwright 설치본) | 브라우저 본체 |
 | python3 | 표준 라이브러리만 | 스냅샷 후처리(`snaptrim.py`), 본문 추출 |
+| Python `cryptography` 모듈 | `python3 -c 'import cryptography'` 통과 | agent-vault(`vault.py`)의 Fernet 암호화. user site-packages에 설치된 경우 `PYTHONNOUSERSITE`가 설정된 실행 환경에서는 안 보여 미설치처럼 실패한다 — 그 환경에서는 변수를 비우고 실행할 것 (doctor의 vault-login 항목이 실행 가능 여부까지 찔러 알려준다) |
 | socat | | 로컬 프록시 릴레이(127.0.0.1:18080) — 비로컬 프록시가 설정된 환경에서만 |
 | certutil, openssl | NSS 도구 | 브라우저 전용 NSS DB에 egress CA 임포트 — 프록시 CA가 있는 환경에서만 |
 | curl | | L0 경량 fetch(`fetch.sh`) |

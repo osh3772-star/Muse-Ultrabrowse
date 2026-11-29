@@ -154,14 +154,65 @@ else
 fi
 
 # --- vault-login readiness --------------------------------------------------------
+# Existence is not readiness: a vault.py that dies on import (e.g. the
+# cryptography module missing — seen on a real install 2026-11-29) leaves
+# vault logins unusable while looking "present". Probe runnability with
+# `list`; its stdout (names/purposes only) is discarded, never printed.
 if [ -f "$HERE/vault-login.mjs" ] && node --check "$HERE/vault-login.mjs" 2>/dev/null; then
-  if [ -f "${MUSE_ULTRA_VAULT_PY:-$HOME/workspace/agent-vault/vault.py}" ]; then
-    ok "vault-login" "vault-login.mjs syntax OK; agent-vault present (contents never inspected)"
-  else
+  VAULT_PY="${MUSE_ULTRA_VAULT_PY:-$HOME/workspace/agent-vault/vault.py}"
+  if [ ! -f "$VAULT_PY" ]; then
     skip "vault-login" "vault-login.mjs OK; agent-vault not installed — vault logins unavailable"
+  else
+    VERR="$(timeout 15 python3 "$VAULT_PY" list 2>&1 >/dev/null | tail -1)"; VRC=$?
+    VNOSITE=0
+    if [ "$VRC" != 0 ] && printf '%s' "$VERR" | grep -q 'ModuleNotFoundError\|ImportError'; then
+      # The cryptography package commonly lives in user site-packages;
+      # an agent environment with PYTHONNOUSERSITE set hides it and the
+      # import dies exactly like a missing install (measured 2026-11-29).
+      # Retry the way a clean shell would run it before judging.
+      VERR2="$(timeout 15 env -u PYTHONNOUSERSITE python3 "$VAULT_PY" list 2>&1 >/dev/null | tail -1)"; VRC2=$?
+      if [ "$VRC2" = 0 ]; then VRC=0; VNOSITE=1; else VERR="$VERR2"; fi
+    fi
+    if [ "$VRC" = 0 ]; then
+      if [ "$VNOSITE" = 1 ]; then
+        ok "vault-login" "vault-login.mjs syntax OK; agent-vault runnable (clear PYTHONNOUSERSITE — cryptography is a user-site install)"
+      else
+        ok "vault-login" "vault-login.mjs syntax OK; agent-vault present and runnable (contents never inspected)"
+      fi
+    elif printf '%s' "$VERR" | grep -q 'ModuleNotFoundError\|ImportError'; then
+      bad "vault-login" "agent-vault present but not runnable: $VERR — the Python cryptography module must be importable" 0
+    elif printf '%s' "$VERR" | grep -qi 'not initialized\|no vault\|init'; then
+      skip "vault-login" "agent-vault present; vault not initialized yet — run vault.py init"
+    else
+      bad "vault-login" "agent-vault present but 'vault.py list' failed: ${VERR:-no error output}" 0
+    fi
   fi
 else
   bad "vault-login" "vault-login.mjs missing or has a syntax error" 0
+fi
+
+# --- credential intake state -------------------------------------------------------
+# Reports the recorded intake path only (A sheet / B file); with path A it
+# also asks sheet-intake.py for the connector status line. No values are
+# read or printed — intake.json holds no secrets by design.
+if [ -f "$HERE/intake/intake.sh" ]; then
+  INTAKE_PATH="$(python3 - "$MUSE_ULTRA_STATE_DIR/intake.json" <<'PYEOF' 2>/dev/null
+import json, sys
+try:
+    print(json.load(open(sys.argv[1])).get("path", ""))
+except Exception:
+    print("")
+PYEOF
+)"
+  case "$INTAKE_PATH" in
+    A)
+      SHEET_STATUS="$(timeout 20 python3 "$HERE/intake/sheet-intake.py" status 2>/dev/null | head -1)"
+      ok "intake" "path A (sheet) recorded; ${SHEET_STATUS:-sheet status unavailable}" ;;
+    B) ok "intake" "path B (file round-trip) recorded" ;;
+    *) skip "intake" "not set up yet — run intake/intake.sh setup" ;;
+  esac
+else
+  skip "intake" "intake tools not present in this tree"
 fi
 
 # --- daemon smoke (opt-in) ---------------------------------------------------------
