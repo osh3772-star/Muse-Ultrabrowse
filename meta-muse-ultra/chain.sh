@@ -92,7 +92,9 @@ if [ "$MODE" = "open" ]; then
     setcache l1 F-AUTH
     fin L1 fail F-AUTH "L1:F-AUTH" 5
   fi
-  setcache l1 "${CODE:-F-NET}"
+  # F-RATE is transient (a window, not a property of the domain): the
+  # ratewin store carries it, routecache must not.
+  [ "${CODE:-}" != "F-RATE" ] && setcache l1 "${CODE:-F-NET}"
   fin L1 fail "${CODE:-F-NET}" "L1:${CODE:-F-NET}" 3
 fi
 
@@ -110,7 +112,8 @@ else
   fi
   # F-DETECT is our own detector failing, not a property of the domain:
   # never cache it (it would poison the route for a healthy detector).
-  [ "${CODE:-}" != "F-DETECT" ] && setcache l0 "${CODE:-F-NET}"
+  # F-RATE is likewise transient — ratewin.py carries the window instead.
+  [ "${CODE:-}" != "F-DETECT" ] && [ "${CODE:-}" != "F-RATE" ] && setcache l0 "${CODE:-F-NET}"
   PATHREC="L0:${CODE:-F-NET}"
 fi
 
@@ -145,5 +148,5 @@ if [ "$CODE" = "F-AUTH" ] && [ -n "$VAULT_ENTRY" ]; then
   setcache l1 F-AUTH
   fin L1 fail F-AUTH "$PATHREC>L1:F-AUTH" 5
 fi
-setcache l1 "${CODE:-F-NET}"
+[ "${CODE:-}" != "F-RATE" ] && setcache l1 "${CODE:-F-NET}"
 fin L1 fail "${CODE:-F-NET}" "$PATHREC>L1:${CODE:-F-NET}" 3

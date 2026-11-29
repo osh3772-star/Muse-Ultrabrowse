@@ -58,9 +58,22 @@ PAGES = {
  "/public": (200, f'<html><head><title>Docs</title></head><body><nav><a href="/login">Login</a></nav><p>{PUB}</p></body></html>'),
  "/401": (401, "<html><body><h1>Authentication required</h1></body></html>"),
  "/403": (403, "<html><body><h1>Forbidden</h1></body></html>"),
+ "/throttle": (200, "<html><head><title>Too many requests</title></head><body><p>Too many requests. Please slow down and try again shortly.</p></body></html>"),
 }
+HITS = {}
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/ratelimit":
+            HITS["ratelimit"] = HITS.get("ratelimit", 0) + 1
+            if HITS["ratelimit"] == 1:
+                b = b"<html><body><p>Too many requests</p></body></html>"
+                self.send_response(429); self.send_header("Content-Type","text/html; charset=utf-8")
+                self.send_header("Retry-After","1"); self.send_header("Content-Length",str(len(b))); self.end_headers()
+                self.wfile.write(b); return
+            code, body = 200, f'<html><head><title>Docs</title></head><body><p>{PUB}</p></body></html>'
+            b = body.encode()
+            self.send_response(code); self.send_header("Content-Type","text/html; charset=utf-8"); self.send_header("Content-Length",str(len(b))); self.end_headers()
+            self.wfile.write(b); return
         code, body = PAGES.get(self.path, (404, "<html><body>not found</body></html>"))
         b = body.encode()
         self.send_response(code); self.send_header("Content-Type","text/html; charset=utf-8"); self.send_header("Content-Length",str(len(b))); self.end_headers()

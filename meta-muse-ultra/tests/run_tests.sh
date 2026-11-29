@@ -84,6 +84,18 @@ printf 'import sys; sys.exit(1)\n' > "$T/html2text.py"
 check "F-DETECT broken extractor is F-DETECT in L0" 'code=F-DETECT' "$(l0 public)"
 mv "$T/html2text.py.bak" "$T/html2text.py"
 
+# --- F-RATE (2026-11-29): throttle is its own verdict + Retry-After + window ---
+check "F-RATE throttle page is F-RATE in L0" 'code=F-RATE' "$(l0 throttle)"
+RLOUT=$(l0 ratelimit)
+check "F-RATE 429 with short Retry-After retries to ok" 'status=ok' "$RLOUT"
+check "F-RATE retry is reported" 'rate_retry=1' "$RLOUT"
+python3 "$T/ratewin.py" note ratetest.example 60000
+RW=$(python3 "$T/ratewin.py" check ratetest.example)
+case "$RW" in ''|*[!0-9]*) RW=0 ;; esac
+check "ratewin note leaves a live window" 'live' "$([ "$RW" -gt 0 ] && echo live || echo dead)"
+python3 "$T/ratewin.py" ok ratetest.example
+check "ratewin ok clears the window" '0' "$(python3 "$T/ratewin.py" check ratetest.example)"
+
 # --- vault-match.py (metadata only) ---
 VMETA="$T/vault-meta.json"
 cat > "$VMETA" <<'EOF'
@@ -189,6 +201,7 @@ check "doctor skips a missing vault" 'SKIP  vault-login' "$DOUT"
 if [ "${UB_TEST_SKIP_L1:-}" != "1" ]; then
   check "001 L1 long doc stays ok"        'status=ok'   "$(l1 longdoc)"
   check "001 L1 challenge is F-BOT"       'code=F-BOT'  "$(l1 challenge)"
+  check "F-RATE throttle page is F-RATE in L1" 'code=F-RATE' "$(l1 throttle)"
   check "002 L1 login wall is F-AUTH"     'code=F-AUTH' "$(l1 login)"
   check "002 L1 public page stays ok"     'status=ok'   "$(l1 public)"
   SP=$(stat -c '%a' "$HOME/.local/share/muse-ultra-browser/cdp-daemon.sock" 2>/dev/null || echo '?')

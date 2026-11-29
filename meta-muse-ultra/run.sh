@@ -123,6 +123,13 @@ detect_code() { # file chars -> prints F-IP|F-BOT|F-DETECT|- based on block mark
   grep -qiE 'attention required|sorry, you have been blocked|access denied|접속이 일시적으로 제한|접속이 제한되었습니다|비정상적인 접근이 감지' "$1" || rc1=$?
   if [ $rc1 -eq 0 ]; then echo F-IP; return; fi
   if [ $rc1 -ge 2 ]; then echo F-DETECT; return; fi
+  # F-RATE (2026-11-29): throttle wording on a short page, checked after
+  # the block phrases (a rate phrase inside a block page is a block) and
+  # before the bot phrases (a throttle page is not a challenge).
+  local rc3=0
+  grep -qiE 'too many requests|rate limit|rate limited|please slow down|slow down your requests|요청이 너무 많|잠시 후 다시 시도|アクセスが集中|リクエストが多すぎ|しばらくしてから' "$1" || rc3=$?
+  if [ $rc3 -eq 0 ]; then echo F-RATE; return; fi
+  if [ $rc3 -ge 2 ]; then echo F-DETECT; return; fi
   grep -qiE 'verify you are human|are you a robot|unusual traffic from your computer|just a moment|performing security verification|checking if the site connection is secure|verifying you are human|사람인지 확인하는 중|보안 확인 수행 중' "$1" || rc2=$?
   if [ $rc2 -eq 0 ]; then echo F-BOT; return; fi
   if [ $rc2 -ge 2 ]; then echo F-DETECT; return; fi
@@ -412,6 +419,11 @@ EOF
   CODE=$(detect_code "$OUT" "$CHARS")
   if [ "$CODE" != "-" ]; then
     [ "${UB_DEBUG:-}" = "1" ] && cat "$OUT" >&2
+    if [ "$CODE" = "F-RATE" ]; then
+      # Note the window so a following L0 fetch cools down (ratewin.py).
+      RHOST=$(python3 -c 'import sys; from urllib.parse import urlparse; print((urlparse(sys.argv[1]).hostname or "").lower())' "$URL" 2>/dev/null)
+      [ -n "$RHOST" ] && python3 "$HERE/ratewin.py" note "$RHOST" "${UB_RATE_WINDOW_MS:-15000}" >/dev/null 2>&1
+    fi
     result_line "$MODE" fail "$CODE" "$CHARS" "$VIA"; exit 1
   fi
   if [ "$MODE" = "read" ] && [ "$CHARS" -lt 100 ]; then

@@ -19,16 +19,18 @@ MINCHARS="${L0_MINCHARS:-100}"
 START=$(date +%s.%N)
 
 elapsed() { awk -v s="$START" -v e="$(date +%s.%N)" 'BEGIN{printf "%.1f", e-s}'; }
+EXTRA=""
 result() { # status code chars http
-  echo "%%CHAIN%% lane=L0 mode=read status=$1 code=$2 elapsed_s=$(elapsed) chars=$3 http=$4"
+  echo "%%CHAIN%% lane=L0 mode=read status=$1 code=$2 elapsed_s=$(elapsed) chars=$3 http=$4$EXTRA"
 }
 
 HTML=$(mktemp /tmp/meta-muse-ultra-l0-XXXXXX.html)
 TXT=$(mktemp /tmp/meta-muse-ultra-l0-XXXXXX.txt)
+HDRS=$(mktemp /tmp/meta-muse-ultra-l0-XXXXXX.hdr)
 # Per-request curl stderr (2026-11-27 audit fix, MUSE-011): the old fixed
 # /tmp path let concurrent requests overwrite each other's diagnostics.
 CERR=$(mktemp /tmp/meta-muse-ultra-l0-curl-XXXXXX.err)
-trap 'rm -f "$HTML" "$TXT" "$CERR"' EXIT
+trap 'rm -f "$HTML" "$TXT" "$CERR" "$HDRS"' EXIT
 
 # Supported schemes are http/https only (MUSE-015): anything else gets a
 # distinct F-SCHEME instead of being mistaken for a network failure.
@@ -39,22 +41,102 @@ esac
 
 CURL_PROXY=()
 [ -n "$PROXY" ] && CURL_PROXY=(-x "$PROXY")
-HTTPOUT=$(curl -sS "${CURL_PROXY[@]}" -A "$UA" -L --max-time "$MAXTIME" \
-  -o "$HTML" -w '%{http_code} %{url_effective}' "$URL" 2>"$CERR")
-RC=$?
+
+# --- F-RATE (2026-11-29, adopted from pickle-ultra-browser): throttling is
+# its own verdict, not F-IP. A 429/408/425 status or a throttle page means
+# "slow down", and the remedy differs from a block: honour Retry-After
+# (one retry when the wait is short) and remember a per-host window
+# (ratewin.py) so the next fetch cools down instead of hammering.
+HOST=$(python3 -c 'import sys; from urllib.parse import urlparse; print((urlparse(sys.argv[1]).hostname or "").lower())' "$URL")
+RATE_WINDOW_MS="${UB_RATE_WINDOW_MS:-15000}"
+RATE_RETRY_MAX_MS="${UB_RATE_RETRY_MAX_MS:-5000}"
+RATE_WAIT_MS="${UB_RATE_WINDOW_WAIT_MS:-5000}"
+if [ -n "$HOST" ]; then
+  REMAIN=$(python3 "$HERE/ratewin.py" check "$HOST" 2>/dev/null || echo 0)
+  if [ "${REMAIN:-0}" -gt 0 ] 2>/dev/null; then
+    if [ "$REMAIN" -le "$RATE_WAIT_MS" ]; then
+      sleep "$(awk -v m="$REMAIN" 'BEGIN{printf "%.3f", m/1000}')"
+      EXTRA=" rate_cooldown=1 wait_ms=$REMAIN"
+    else
+      EXTRA=" rate_window_ms=$REMAIN"
+    fi
+  fi
+fi
+
+fetch_once() {
+  HTTPOUT=$(curl -sS "${CURL_PROXY[@]}" -A "$UA" -L --max-time "$MAXTIME" \
+    -D "$HDRS" -o "$HTML" -w '%{http_code} %{url_effective}' "$URL" 2>"$CERR")
+  RC=$?
+  HTTP="${HTTPOUT%% *}"
+  EFFURL="${HTTPOUT#* }"
+  # Last Retry-After header wins (redirect chains repeat header blocks);
+  # value is delta-seconds or an HTTP date.
+  RA_MS=$(python3 - "$HDRS" <<'PYEOF'
+import sys, re
+from email.utils import parsedate_to_datetime
+from datetime import datetime, timezone
+val = None
+try:
+    for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+        m = re.match(r"(?i)retry-after:\s*(.+?)\s*$", line)
+        if m: val = m.group(1)
+except OSError:
+    pass
+if val is None:
+    print(0)
+elif val.isdigit():
+    print(int(val) * 1000)
+else:
+    try:
+        dt = parsedate_to_datetime(val)
+        if dt.tzinfo is None: dt = dt.replace(tzinfo=timezone.utc)
+        print(max(0, int((dt - datetime.now(timezone.utc)).total_seconds() * 1000)))
+    except Exception:
+        print(0)
+PYEOF
+)
+}
+note_rate_window() { # ms
+  [ -n "$HOST" ] && python3 "$HERE/ratewin.py" note "$HOST" "$1" >/dev/null 2>&1
+  EXTRA="$EXTRA rate_window=1 window_ms=$1"
+  [ "${RA_MS:-0}" -gt 0 ] 2>/dev/null && EXTRA="$EXTRA retry_after_ms=$RA_MS ra_src=header"
+}
+
+fetch_once
 if [ $RC -ne 0 ]; then
   if [ $RC -eq 28 ]; then result fail F-TIMEOUT 0 000; else result fail F-NET 0 000; fi
   cat "$CERR" >&2
   exit 1
 fi
-HTTP="${HTTPOUT%% *}"
-EFFURL="${HTTPOUT#* }"
 if [ "$HTTP" = "401" ]; then
   result fail F-AUTH 0 "$HTTP"; exit 1
 fi
-if [ "$HTTP" = "403" ] || [ "$HTTP" = "429" ]; then
+if [ "$HTTP" = "403" ]; then
   result fail F-IP 0 "$HTTP"; exit 1
 fi
+case "$HTTP" in
+  429|408|425)
+    WIN="${RA_MS:-0}"; [ "$WIN" -gt 0 ] 2>/dev/null || WIN="$RATE_WINDOW_MS"
+    note_rate_window "$WIN"
+    if [ "${RA_MS:-0}" -gt 0 ] && [ "$RA_MS" -le "$RATE_RETRY_MAX_MS" ]; then
+      # The server named a short wait: honour it and retry exactly once.
+      sleep "$(awk -v m="$RA_MS" 'BEGIN{printf "%.3f", m/1000}')"
+      fetch_once
+      EXTRA="$EXTRA rate_retry=1 tries=2"
+      if [ $RC -ne 0 ]; then
+        if [ $RC -eq 28 ]; then result fail F-TIMEOUT 0 000; else result fail F-NET 0 000; fi
+        exit 1
+      fi
+      case "$HTTP" in
+        429|408|425) result fail F-RATE 0 "$HTTP"; exit 1 ;;
+        401) result fail F-AUTH 0 "$HTTP"; exit 1 ;;
+        403) result fail F-IP 0 "$HTTP"; exit 1 ;;
+      esac
+    else
+      result fail F-RATE 0 "$HTTP"; exit 1
+    fi
+    ;;
+esac
 case "$HTTP" in
   2*|3*) ;;
   *) result fail F-NET 0 "$HTTP"; exit 1 ;;
@@ -95,11 +177,20 @@ if [ "$CHARS" -lt 2500 ]; then
   if grep -qiE 'verify you are human|are you a robot|unusual traffic from your computer|just a moment|performing security verification|checking if the site connection is secure|verifying you are human|사람인지 확인하는 중|보안 확인 수행 중' "$TXT"; then
     result fail F-BOT "$CHARS" "$HTTP"; exit 1
   fi
+  # Throttle page with HTTP 200 (the HN case: an 80-char "too many
+  # requests" body used to surface as F-EMPTY). Block/bot verdicts above
+  # take precedence — a rate phrase inside a block page is still a block.
+  if grep -qiE 'too many requests|rate limit|rate limited|please slow down|slow down your requests|요청이 너무 많|잠시 후 다시 시도|アクセスが集中|リクエストが多すぎ|しばらくしてから' "$TXT"; then
+    WIN="${RA_MS:-0}"; [ "$WIN" -gt 0 ] 2>/dev/null || WIN="$RATE_WINDOW_MS"
+    note_rate_window "$WIN"
+    result fail F-RATE "$CHARS" "$HTTP"; exit 1
+  fi
 fi
 if [ "$CHARS" -lt "$MINCHARS" ]; then
   result fail F-EMPTY "$CHARS" "$HTTP"; exit 1
 fi
 cat "$TXT"
 printf '\n'  # extracted text may lack a trailing newline — keep result line parseable
+[ -n "$HOST" ] && python3 "$HERE/ratewin.py" ok "$HOST" >/dev/null 2>&1
 result ok - "$CHARS" "$HTTP"
 exit 0
