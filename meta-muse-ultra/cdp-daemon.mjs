@@ -220,7 +220,16 @@ function onWsMessage(ev) {
     // deliberately NOT mirrored here, it would double-report every
     // popup (each window.open also creates a target).
     if (m.method === 'Page.javascriptDialogOpening' && s.signals) {
-      s.signals.push({ t: Date.now(), kind: 'dialog', dialogType: (m.params && m.params.type) || '', message: (m.params && m.params.message) || '' });
+      // Dismiss every JS dialog the moment it opens (2026-11-30, adopted
+      // from pickle-ultra-browser 13차 A1): an unanswered dialog blocks
+      // the renderer, so the click that opened it "succeeded" while the
+      // rest of the script stalled into a 60s F-TIMEOUT. Always dismiss
+      // (accept:false) — accepting a confirm can execute a deletion and
+      // accepting beforeunload discards typed input. The signal records
+      // that WE dismissed it, so callers can tell an auto-dismissed
+      // dialog from one a script handled itself.
+      s.signals.push({ t: Date.now(), kind: 'dialog', dialogType: (m.params && m.params.type) || '', message: (m.params && m.params.message) || '', dismissed: 1, dialogFrom: 'auto' });
+      cdpSend('Page.handleJavaScriptDialog', { accept: false }, m.sessionId).catch(() => {});
     }
     if (m.method === 'Page.downloadWillBegin' || m.method === 'Page.downloadProgress') {
       noteDownloadEvent(m.method, m.params || {}, m.sessionId);
@@ -411,6 +420,42 @@ function buildFocusScript(ref) {
     ? `document.querySelector('[${ELEMENT_ID_ATTR}="' + ${JSON.stringify(ref.id)} + '"]')`
     : `document.querySelector(${JSON.stringify(ref.selector)})`;
   return `(() => { const el = ${lookup}; if (!el) return false; el.focus(); return true; })()`;
+}
+function buildCheckFactsScript(ref) {
+  const lookup = ref.id
+    ? `document.querySelector('[${ELEMENT_ID_ATTR}="' + ${JSON.stringify(ref.id)} + '"]')`
+    : `document.querySelector(${JSON.stringify(ref.selector)})`;
+  return `(() => {
+    let el = ${lookup};
+    if (!el) return { found: false };
+    let viaLabel = false;
+    if (el.tagName === 'LABEL') {
+      const c = el.control || el.querySelector('input,select,textarea,button');
+      if (c) { el = c; viaLabel = true; }
+    }
+    const tag = el.tagName.toLowerCase();
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    const nativeKind = (tag === 'input' && type === 'checkbox') ? 'checkbox' : (tag === 'input' && type === 'radio') ? 'radio' : '';
+    const ariaChecked = el.getAttribute('aria-checked');
+    const ARIA_KINDS = { checkbox: 'checkbox', radio: 'radio', switch: 'switch', menuitemcheckbox: 'checkbox', menuitemradio: 'radio', option: 'option', treeitem: 'treeitem' };
+    const ariaKind = (!nativeKind && ariaChecked !== null && ARIA_KINDS[role]) ? ARIA_KINDS[role] : '';
+    const kind = nativeKind || ariaKind || '';
+    const st = window.getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    const hidden = st.display === 'none' || st.visibility === 'hidden' || (rect.width === 0 && rect.height === 0);
+    let checked = false, mixed = false;
+    if (nativeKind) { checked = !!el.checked; mixed = !!el.indeterminate; }
+    else if (ariaKind) { checked = ariaChecked === 'true'; mixed = ariaChecked === 'mixed'; }
+    return { found: true, tag, type, role, kind, native: nativeKind ? 1 : 0, aria: ariaKind ? 1 : 0,
+      checkable: kind ? 1 : 0, checked, mixed, disabled: !!el.disabled, hidden, viaLabel };
+  })()`;
+}
+function buildLabelControlClickScript(ref) {
+  const lookup = ref.id
+    ? `document.querySelector('[${ELEMENT_ID_ATTR}="' + ${JSON.stringify(ref.id)} + '"]')`
+    : `document.querySelector(${JSON.stringify(ref.selector)})`;
+  return `(() => { let el = ${lookup}; if (!el) return false; if (el.tagName === 'LABEL') { const c = el.control || el.querySelector('input,select,textarea,button'); if (c) el = c; } el.click(); return true; })()`;
 }
 
 // --- Challenge detect + wait (2026-11-27) ---
@@ -869,12 +914,89 @@ class UBPage {
       await this.dispatchKey(SPECIAL_KEYS.Backspace, 0, 'keyUp');
     }
     await this.cdp('Input.insertText', { text: String(text) });
-    return { typed: refLabel(ref), chars: String(text).length };
+    const out = { typed: refLabel(ref), chars: String(text).length };
+    // Value-length readback (2026-11-30, adopted from pickle-ultra-
+    // browser P-48): lengths only, never the value — enough to tell
+    // "the page holds everything we sent" from "the page cut it"
+    // (maxlength, masks, normalization). The field is the focused one;
+    // a failed readback omits the fields instead of guessing.
+    try {
+      const vl = await this.evaluate(() => {
+        const el = document.activeElement;
+        if (!el || !('value' in el)) return -1;
+        return String(el.value).length;
+      });
+      if (typeof vl === 'number' && vl >= 0) {
+        out.value_len = vl;
+        if (vl < out.chars) out.value_short = 1;
+      }
+    } catch {}
+    return out;
   }
   async typeText(text) {
     await this.assertNotPasswordField();
     await this.cdp('Input.insertText', { text: String(text) });
     return { chars: String(text).length };
+  }
+  // --- check(): set a checkbox/radio/switch to a wanted state --------
+  // (2026-11-30, adopted from pickle-ultra-browser P-40; the rules are
+  // Playwright check/uncheck semantics, re-implemented.) click() alone
+  // is a blind toggle: a caller who cannot swear to the current state
+  // (retry, re-render, a form someone else touched) flips the wrong
+  // box. check() reads first, clicks at most once, then re-reads until
+  // the state settles or the wait window closes — re-running it
+  // converges instead of toggling. Refusals happen BEFORE any click:
+  // element_not_found / not_checkable / check_disabled / check_hidden /
+  // radio_cannot_uncheck (a radio is unset by choosing its sibling;
+  // clicking it is not free, so we refuse instead of clicking and
+  // reporting "not changed"). A mixed (indeterminate) state goes to on
+  // with one click; wanting off from mixed clicks nothing and reports
+  // not_changed with was=mixed.
+  async docState() {
+    const r = await this.cdp('Page.getFrameTree');
+    const f = (r && r.frameTree && r.frameTree.frame) || {};
+    return { url: f.url || '', loaderId: f.loaderId || '', unreachableUrl: f.unreachableUrl || '' };
+  }
+  async checkFacts(ref) {
+    const r = parseRef(ref);
+    return this.evaluate(buildCheckFactsScript(r));
+  }
+  async check(ref, opts = {}) {
+    const want = (opts && opts.want === 'off') ? 'off' : 'on';
+    const waitMs = Math.max(0, Number((opts && opts.waitMs) || 400));
+    const before = await this.docState().catch(() => null);
+    const f0 = await this.checkFacts(ref);
+    const base = { want, clicks: 0, changed: 0 };
+    if (!f0 || !f0.found) return { ...base, ok: false, refuse: 'element_not_found', check: 'gone', was: 'gone', kind: '', native: 0, aria: 0, mixed: 0 };
+    const facts = { kind: f0.kind || '', native: f0.native, aria: f0.aria };
+    const was = f0.mixed ? 'mixed' : (f0.checked ? 'on' : 'off');
+    if (!f0.checkable) return { ...base, ...facts, ok: false, refuse: 'not_checkable', check: was, was, mixed: f0.mixed ? 1 : 0 };
+    if (f0.disabled) return { ...base, ...facts, ok: false, refuse: 'check_disabled', check: was, was, mixed: f0.mixed ? 1 : 0 };
+    if (f0.hidden) return { ...base, ...facts, ok: false, refuse: 'check_hidden', check: was, was, mixed: f0.mixed ? 1 : 0 };
+    if (want === 'off' && f0.kind === 'radio') return { ...base, ...facts, ok: false, refuse: 'radio_cannot_uncheck', check: was, was, mixed: f0.mixed ? 1 : 0 };
+    if (was === want) return { ...base, ...facts, ok: true, check: was, was, mixed: f0.mixed ? 1 : 0 };
+    if (was === 'mixed' && want === 'off') return { ...base, ...facts, ok: false, refuse: 'not_changed', check: was, was, mixed: 1 };
+    if (f0.viaLabel) {
+      await this.evaluate(buildLabelControlClickScript(parseRef(ref)));
+    } else {
+      await this.click(ref);
+    }
+    base.clicks = 1;
+    let verdict = null;
+    const deadline = Date.now() + waitMs;
+    for (;;) {
+      const last = await this.checkFacts(ref).catch(() => null);
+      if (!last || !last.found) { verdict = { ...base, ...facts, ok: false, refuse: 'verify_gone', check: 'gone', was, mixed: f0.mixed ? 1 : 0 }; break; }
+      const now = last.mixed ? 'mixed' : (last.checked ? 'on' : 'off');
+      if (now === want) { verdict = { ...base, ...facts, ok: true, check: now, was, changed: 1, mixed: last.mixed ? 1 : 0 }; break; }
+      if (Date.now() >= deadline) { verdict = { ...base, ...facts, ok: false, refuse: 'not_changed', check: now, was, mixed: last.mixed ? 1 : 0 }; break; }
+      await new Promise(r2 => setTimeout(r2, 50));
+    }
+    // nav=1 only when the document itself was replaced (loaderId
+    // changed) — a same-document pushState is not a navigation.
+    const after = await this.docState().catch(() => null);
+    if (before && after && before.loaderId && after.loaderId && before.loaderId !== after.loaderId) verdict.nav = 1;
+    return verdict;
   }
   // challenge(opts): detect a human-verification challenge on the page
   // and, when one is present, wait for it to resolve on its own.
