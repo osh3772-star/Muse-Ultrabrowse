@@ -17,6 +17,10 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="$(dirname "$HERE")"
 T=$(mktemp -d /tmp/ub-tests-XXXXXX)
+# Isolate the suite's daemon (own socket + state) so a resident
+# keep-warm daemon on the real state dir is never stopped, revived or
+# talked to by the tests — and the suite never kills the live daemon.
+export MUSE_ULTRA_STATE_DIR="$T/state"
 PORT=8937
 PASS=0; FAIL=0
 cleanup() {
@@ -41,6 +45,7 @@ check() { # name expected-substr actual
 }
 l0() { (cd "$T" && env -u HTTPS_PROXY -u https_proxy ./fetch.sh "http://127.0.0.1:$PORT/$1" 2>/dev/null | grep '^%%CHAIN%%'); }
 l1() { (cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 90 ./run.sh read "http://127.0.0.1:$PORT/$1" 2>/dev/null | grep '^%%CHAIN%%'); }
+l1x() { (cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 90 ./run.sh read "$1" 2>/dev/null | grep '^%%CHAIN%%'); }
 
 # --- L0 (fetch.sh) ---
 check "001 long technical doc is not a block page" 'status=ok'        "$(l0 longdoc)"
@@ -351,12 +356,21 @@ await t.finish({ keep: [] });
 EOF
   DOUT=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 60 ./run.sh -f "$T/dialog.js" 2>/dev/null)
   check "dialog is auto-dismissed and the script completes" 'DIALOGMARKER=answer-false' "$DOUT"
-  # NOTE: no live L1 cross-host landed test — the daemon's page sessions
-  # do not survive ANY cross-host main-frame navigation (pre-existing,
-  # verified identical on the pre-round-3 tree: the load waiters stay on
-  # the old session after Chrome's process swap). The L1 landed fields
-  # ride the same computation as the L0 ones tested above and start
-  # reporting once that daemon limitation is lifted.
+  # L1 landed host, live (the round-3 NOTE here blamed a daemon
+  # cross-site session wedge — that was wrong twice over: the fixture
+  # server was single-threaded and parked the browser's connections,
+  # and run.sh's landed grep then killed lean/fp reads silently under
+  # set -euo pipefail. Both fixed 2026-11-30; these tests pin them.)
+  L1X=$(l1x "http://localhost:$PORT/redir")
+  check "L1 full cross-host redirect lands" 'status=ok' "$L1X"
+  check "L1 full cross-host landed fields" 'landed_elsewhere=1 from_host=localhost to_host=127.0.0.1' "$L1X"
+  L1LEAN=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 90 ./run.sh read --lean "http://localhost:$PORT/redir" 2>/dev/null | grep '^%%CHAIN%%')
+  check "L1 lean cross-host lands and reports" 'landed_elsewhere=1 from_host=localhost to_host=127.0.0.1' "$L1LEAN"
+  L1FP=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 90 ./run.sh read --fp "http://127.0.0.1:$PORT/public" 2>/dev/null | grep '^%%CHAIN%%')
+  check "L1 fp read returns a verdict (no silent death)" 'status=ok' "$L1FP"
+  L1FPX=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 90 ./run.sh read --fp "http://localhost:$PORT/redir" 2>/dev/null | grep '^%%CHAIN%%')
+  check "L1 fp cross-host is blocked by policy, verdict intact" 'status=fail' "$L1FPX"
+  check "L1 fp cross-host reports the miss" 'landed_elsewhere=1' "$L1FPX"
   VREGEX=$(cd "$T" && node -e '
 const src = require("fs").readFileSync("vault-login.mjs", "utf8");
 const m = src.match(/const isVerify = .*?\/([^/]+)\/i\.test/);

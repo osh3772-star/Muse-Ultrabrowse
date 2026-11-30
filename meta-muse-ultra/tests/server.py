@@ -93,5 +93,10 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(code); self.send_header("Content-Type","text/html; charset=utf-8"); self.send_header("Content-Length",str(len(b))); self.end_headers()
         self.wfile.write(b)
     def log_message(self, *a): pass
-socketserver.TCPServer.allow_reuse_address = True
-socketserver.TCPServer(("127.0.0.1", 8937), H).serve_forever()
+socketserver.ThreadingTCPServer.daemon_threads = True
+socketserver.ThreadingTCPServer.allow_reuse_address = True
+# Threaded on purpose: a single-threaded server serializes connections,
+# and a browser's pooled/preconnect sockets can park it — redirect
+# reads then hang for reasons that look exactly like a browser defect
+# (the 2026-11-30 "cross-site wedge" was this, not the daemon).
+socketserver.ThreadingTCPServer(("127.0.0.1", 8937), H).serve_forever()

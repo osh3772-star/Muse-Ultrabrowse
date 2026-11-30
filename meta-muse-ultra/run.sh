@@ -15,6 +15,8 @@
 #                          stop-relay.sh stops it, explicitly only)
 #   run.sh status        — daemon status
 #   run.sh warm          — pre-start the daemon (skip cold start on next call)
+#   keep-warm.sh         — resident keeper loop (systemd service
+#                          muse-ultra-keeper): daemon+Chrome always up
 #   run.sh batch <file>  — run several steps from a file in this one process
 #                          (see batch.sh; one exec, daemon started once)
 #   run.sh doctor [--smoke] — environment checks (see doctor.sh; --smoke boots
@@ -298,7 +300,7 @@ FPEOF
     # settles — measured across goto load/domcontentloaded/commit and raw
     # Page.navigate variants). Raw evaluate/CDP extraction works fine.
     if [ "$MODE" = "read" ]; then
-      LOGCALL="console.log(await p.evaluate(() => { const b = document.body; if (!b) return ''; return b.innerText || b.textContent || ''; }));"
+      LOGCALL="console.log('UBLANDEDURL ' + await p.evaluate('location.href')); console.log(await p.evaluate(() => { const b = document.body; if (!b) return ''; return b.innerText || b.textContent || ''; }));"
     else
       LOGCALL=$(cat <<'OUTEOF'
 console.log(await p.evaluate(() => {
@@ -428,12 +430,25 @@ EOF
     exit 1
   fi
   # Landed-host fields (2026-11-30, adopted from pickle-ultra-browser
-  # 13차 A2): the snapshot/lean output carries the final url: — when its
-  # host differs from the requested host, the verdict line says so.
+  # 13차 A2): when the final URL's host differs from the requested host,
+  # the verdict line says so. Sources, in order: the UBLANDEDURL marker
+  # the lean/fp read script prints (its extraction is body-only, so no
+  # url: line exists), then the snapshot's url: line. EVERY lookup here
+  # is fail-safe (|| true): run.sh runs under set -euo pipefail, and a
+  # bare grep miss in this command substitution killed the whole read
+  # silently — no body, no verdict, exit 1 — for every lean/fp read
+  # (found 2026-11-30; the suite had no lean/fp read coverage).
   LANDED_EXTRA=""
-  FINALURL=$(grep -m1 '^url: ' "$RAW" 2>/dev/null | sed 's/^url: //')
+  FINALURL=$(grep -m1 '^UBLANDEDURL ' "$RAW" 2>/dev/null | sed 's/^UBLANDEDURL //' || true)
+  if [ -z "$FINALURL" ]; then
+    FINALURL=$(grep -m1 '^url: ' "$RAW" 2>/dev/null | sed 's/^url: //' || true)
+  fi
+  if grep -q '^UBLANDEDURL ' "$OUT" 2>/dev/null; then
+    sed -i '/^UBLANDEDURL /d' "$OUT"
+    CHARS=$(wc -m < "$OUT")
+  fi
   if [ -n "$FINALURL" ]; then
-    LANDED_EXTRA=$(python3 -c 'import sys; from urllib.parse import urlparse; a=(urlparse(sys.argv[1]).hostname or "").lower(); b=(urlparse(sys.argv[2]).hostname or "").lower(); print(f" landed_elsewhere=1 from_host={a} to_host={b}" if a and b and a != b else "")' "$URL" "$FINALURL" 2>/dev/null)
+    LANDED_EXTRA=$(python3 -c 'import sys; from urllib.parse import urlparse; a=(urlparse(sys.argv[1]).hostname or "").lower(); b=(urlparse(sys.argv[2]).hostname or "").lower(); print(f" landed_elsewhere=1 from_host={a} to_host={b}" if a and b and a != b else "")' "$URL" "$FINALURL" 2>/dev/null || true)
   fi
   # Login wall (2026-11-27 audit fix, MUSE-002): the generated script probes
   # the live DOM for a password field (dynamic forms included) and prints a
