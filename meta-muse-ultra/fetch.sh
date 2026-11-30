@@ -21,7 +21,15 @@ START=$(date +%s.%N)
 elapsed() { awk -v s="$START" -v e="$(date +%s.%N)" 'BEGIN{printf "%.1f", e-s}'; }
 EXTRA=""
 result() { # status code chars http
-  echo "%%CHAIN%% lane=L0 mode=read status=$1 code=$2 elapsed_s=$(elapsed) chars=$3 http=$4$EXTRA"
+  # Landed-host fields (2026-11-30, adopted from pickle-ultra-browser
+  # 13차 A2): when the fetch landed on a DIFFERENT host than requested,
+  # say so on the verdict line — a cross-host redirect otherwise reads
+  # as an ordinary success. Same host (path-only moves) stays silent.
+  local landed=""
+  if [ -n "${EFFURL:-}" ]; then
+    landed=$(python3 -c 'import sys; from urllib.parse import urlparse; a=(urlparse(sys.argv[1]).hostname or "").lower(); b=(urlparse(sys.argv[2]).hostname or "").lower(); print(f" landed_elsewhere=1 from_host={a} to_host={b}" if a and b and a != b else "")' "$URL" "$EFFURL" 2>/dev/null)
+  fi
+  echo "%%CHAIN%% lane=L0 mode=read status=$1 code=$2 elapsed_s=$(elapsed) chars=$3 http=$4$EXTRA$landed"
 }
 
 HTML=$(mktemp /tmp/meta-muse-ultra-l0-XXXXXX.html)
@@ -120,9 +128,13 @@ case "$HTTP" in
     note_rate_window "$WIN"
     if [ "${RA_MS:-0}" -gt 0 ] && [ "$RA_MS" -le "$RATE_RETRY_MAX_MS" ]; then
       # The server named a short wait: honour it and retry exactly once.
+      # Capture the wait BEFORE the retry — fetch_once re-parses the new
+      # response's headers and would zero RA_MS (measured 2026-11-30:
+      # wait_ms came out 0 on the success line).
+      WAIT_MS="$RA_MS"
       sleep "$(awk -v m="$RA_MS" 'BEGIN{printf "%.3f", m/1000}')"
       fetch_once
-      EXTRA="$EXTRA rate_retry=1 tries=2"
+      EXTRA="$EXTRA rate_retry=1 tries=2 wait_ms=$WAIT_MS"
       if [ $RC -ne 0 ]; then
         if [ $RC -eq 28 ]; then result fail F-TIMEOUT 0 000; else result fail F-NET 0 000; fi
         exit 1

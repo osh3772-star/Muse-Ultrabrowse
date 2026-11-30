@@ -23,6 +23,10 @@
 #                          [--no-background] [--margin mm] [--scale n]
 #                          — print the page to PDF (see pdf.sh; first-party
 #                          Fetch policy, %PDF- magic is the success test)
+#   run.sh check <url> <ref|css> [--off] [--wait-ms N]
+#                          — set a checkbox/radio/switch to the wanted
+#                          state (see check.sh; reads first, clicks at
+#                          most once, verifies — never a blind toggle)
 # open/read/js print a final structured line:
 #   %%CHAIN%% lane=L1 mode=<m> status=ok|fail code=<F-*|-> elapsed_s=<n> chars=<n> via=<full|viewport|->
 # The launcher auto-starts its daemon on the first real call; do NOT pre-wait
@@ -104,12 +108,13 @@ case "${1:-}" in
   doctor) shift; exec "$HERE/doctor.sh" "$@" ;;
   batch) shift; exec "$HERE/batch.sh" "$@" ;;
   pdf) shift; exec "$HERE/pdf.sh" "$@" ;;
+  check) shift; exec "$HERE/check.sh" "$@" ;;
 esac
 
 START=$(date +%s.%N)
 elapsed() { awk -v s="$START" -v e="$(date +%s.%N)" 'BEGIN{printf "%.1f", e-s}'; }
 result_line() { # mode status code chars via
-  echo "%%CHAIN%% lane=L1 mode=$1 status=$2 code=$3 elapsed_s=$(elapsed) chars=$4 via=$5$RESEND_EXTRA"
+  echo "%%CHAIN%% lane=L1 mode=$1 status=$2 code=$3 elapsed_s=$(elapsed) chars=$4 via=$5$RESEND_EXTRA$LANDED_EXTRA"
 }
 detect_code() { # file chars -> prints F-IP|F-BOT|F-DETECT|- based on block markers
   # Corroboration (2026-11-27 audit fix, MUSE-001): a keyword alone does not
@@ -143,6 +148,7 @@ detect_code() { # file chars -> prints F-IP|F-BOT|F-DETECT|- based on block mark
 
 . "$HERE/resend-policy.sh"
 RESEND_EXTRA=""
+LANDED_EXTRA=""
 run_client() { # script-file [class] -> runs the muse-ultra-browser client,
   # retrying exactly once when resend-policy.sh says the retry cannot
   # double the work. The historical case is the daemon socket race
@@ -420,6 +426,14 @@ EOF
     head -30 "$RAW" >&2
     result_line "$MODE" fail "$CODE" 0 "$VIA"
     exit 1
+  fi
+  # Landed-host fields (2026-11-30, adopted from pickle-ultra-browser
+  # 13차 A2): the snapshot/lean output carries the final url: — when its
+  # host differs from the requested host, the verdict line says so.
+  LANDED_EXTRA=""
+  FINALURL=$(grep -m1 '^url: ' "$RAW" 2>/dev/null | sed 's/^url: //')
+  if [ -n "$FINALURL" ]; then
+    LANDED_EXTRA=$(python3 -c 'import sys; from urllib.parse import urlparse; a=(urlparse(sys.argv[1]).hostname or "").lower(); b=(urlparse(sys.argv[2]).hostname or "").lower(); print(f" landed_elsewhere=1 from_host={a} to_host={b}" if a and b and a != b else "")' "$URL" "$FINALURL" 2>/dev/null)
   fi
   # Login wall (2026-11-27 audit fix, MUSE-002): the generated script probes
   # the live DOM for a password field (dynamic forms included) and prints a

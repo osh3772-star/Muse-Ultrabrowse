@@ -59,10 +59,24 @@ PAGES = {
  "/401": (401, "<html><body><h1>Authentication required</h1></body></html>"),
  "/403": (403, "<html><body><h1>Forbidden</h1></body></html>"),
  "/throttle": (200, "<html><head><title>Too many requests</title></head><body><p>Too many requests. Please slow down and try again shortly.</p></body></html>"),
+ "/dialog": (200, "<html><head><title>Dialog</title></head><body><button id=\"ask\" onclick=\"var r = confirm('Proceed?'); document.getElementById('marker').textContent = 'answer-' + r;\">Ask me</button><div id=\"marker\">pending</div></body></html>"),
+ "/typepage": (200, "<html><head><title>Type</title></head><body><input id=\"short\" type=\"text\" maxlength=\"5\" placeholder=\"shortcode\"><input id=\"plain\" type=\"text\" placeholder=\"plainfield\"></body></html>"),
+ "/checkpage": (200, "<html><head><title>Check</title></head><body>"
+   "<input type=\"checkbox\" id=\"cb1\"><input type=\"checkbox\" id=\"cb2\" checked>"
+   "<input type=\"radio\" name=\"r\" id=\"r1\"><input type=\"radio\" name=\"r\" id=\"r2\" checked>"
+   "<input type=\"checkbox\" id=\"cbd\" disabled>"
+   "<div role=\"switch\" id=\"sw\" aria-checked=\"false\" tabindex=\"0\" onclick=\"this.setAttribute('aria-checked', this.getAttribute('aria-checked')==='true'?'false':'true')\">sw</div>"
+   "<label id=\"lab\"><input type=\"checkbox\" id=\"cbl\">wrapped</label>"
+   "</body></html>"),
 }
 HITS = {}
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/redir":
+            host = self.headers.get("Host", "127.0.0.1:8937")
+            port = host.rsplit(":", 1)[-1] if ":" in host else "8937"
+            self.send_response(302); self.send_header("Location", f"http://127.0.0.1:{port}/public")
+            self.send_header("Content-Length", "0"); self.end_headers(); return
         if self.path == "/ratelimit":
             HITS["ratelimit"] = HITS.get("ratelimit", 0) + 1
             if HITS["ratelimit"] == 1:

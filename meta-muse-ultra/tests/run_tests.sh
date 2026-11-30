@@ -89,6 +89,9 @@ check "F-RATE throttle page is F-RATE in L0" 'code=F-RATE' "$(l0 throttle)"
 RLOUT=$(l0 ratelimit)
 check "F-RATE 429 with short Retry-After retries to ok" 'status=ok' "$RLOUT"
 check "F-RATE retry is reported" 'rate_retry=1' "$RLOUT"
+check "F-RATE retry reports the wait" 'wait_ms=1000' "$RLOUT"
+check "L0 cross-host redirect is reported" 'landed_elsewhere=1 from_host=localhost to_host=127.0.0.1' "$(cd "$T" && env -u HTTPS_PROXY -u https_proxy ./fetch.sh "http://localhost:$PORT/redir" 2>/dev/null | grep '^%%CHAIN%%')"
+check "L0 same-host fetch has no landed fields" 'plain' "$(L0P=$(l0 public); case "$L0P" in *landed_elsewhere*) echo marked ;; *) echo plain ;; esac)"
 python3 "$T/ratewin.py" note ratetest.example 60000
 RW=$(python3 "$T/ratewin.py" check ratetest.example)
 case "$RW" in ''|*[!0-9]*) RW=0 ;; esac
@@ -218,6 +221,11 @@ printf 'fake\n' > "$T/vault3/entries/x.enc"; chmod 640 "$T/vault3/entries/x.enc"
 DOUT=$(cd "$T" && env -u PYTHONNOUSERSITE MUSE_ULTRA_STATE_DIR="$T/doctor-state" MUSE_ULTRA_VAULT_PY="$T/vault3/vault.py" bash doctor.sh 2>/dev/null)
 check "doctor fails a world-readable vault.key" 'FAIL  vault-perms' "$DOUT"
 check "doctor names the readable key as the critical problem" 'vault.key must be owner-only' "$DOUT"
+chmod 600 "$T/vault3/keys/vault.key" "$T/vault3/entries/x.enc"; chmod 755 "$T/vault3/entries"
+DOUT=$(cd "$T" && env -u PYTHONNOUSERSITE MUSE_ULTRA_STATE_DIR="$T/doctor-state" MUSE_ULTRA_VAULT_PY="$T/vault3/vault.py" bash doctor.sh 2>/dev/null)
+check "doctor fails an open entries directory" 'FAIL  vault-perms' "$DOUT"
+check "doctor names the directory rule" 'dirs 0700' "$DOUT"
+chmod 700 "$T/vault3/entries"
 rm -f "$T/doctor-state/intake.json"
 DOUT=$(cd "$T" && MUSE_ULTRA_STATE_DIR="$T/doctor-state" MUSE_ULTRA_VAULT_PY="$T/broken-vault.py" bash doctor.sh 2>/dev/null)
 check "doctor fails a vault that dies on import" 'FAIL  vault-login' "$DOUT"
@@ -324,6 +332,87 @@ EOF
   check "pdf navigation failure is F-NET, not a PDF of the error page" 'code=F-NET' "$POUT"
   (cd "$T" && ./run.sh pdf "http://127.0.0.1:$PORT/public" "$T/x.pdf" --bogus >/dev/null 2>&1); PRC=$?
   check "pdf unknown option exits 2" 'rc=2' "rc=$PRC"
+  # --- round 3 (2026-11-30): dialog auto-dismiss + landed host ---
+  cat > "$T/dialog.js" <<EOF
+const t = await taskSpace("dlg" + Date.now());
+const p = await t.newPage();
+await p.goto("http://127.0.0.1:$PORT/dialog");
+const els = await p.elements();
+const b = els.elements.find(e => (e.text || "").includes("Ask"));
+await p.click(b.id);
+let marker = "";
+for (let i = 0; i < 20; i++) {
+  marker = await p.evaluate(() => document.getElementById("marker").textContent);
+  if (marker !== "pending") break;
+  await new Promise(r => setTimeout(r, 250));
+}
+console.log("DIALOGMARKER=" + marker);
+await t.finish({ keep: [] });
+EOF
+  DOUT=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 60 ./run.sh -f "$T/dialog.js" 2>/dev/null)
+  check "dialog is auto-dismissed and the script completes" 'DIALOGMARKER=answer-false' "$DOUT"
+  # NOTE: no live L1 cross-host landed test — the daemon's page sessions
+  # do not survive ANY cross-host main-frame navigation (pre-existing,
+  # verified identical on the pre-round-3 tree: the load waiters stay on
+  # the old session after Chrome's process swap). The L1 landed fields
+  # ride the same computation as the L0 ones tested above and start
+  # reporting once that daemon limitation is lifted.
+  VREGEX=$(cd "$T" && node -e '
+const src = require("fs").readFileSync("vault-login.mjs", "utf8");
+const m = src.match(/const isVerify = .*?\/([^/]+)\/i\.test/);
+if (!m) { console.log("NOREGEX"); process.exit(0); }
+const re = new RegExp(m[1], "i");
+const hits = ["기기확인", "2fa 인증", "2FA required"].map(s => re.test(s) ? "hit" : "miss").join(",");
+const dash = re.test("대시보드 환영합니다") ? "bad-hit" : "clean";
+console.log(hits + " " + dash);
+')
+  check "isVerify knows the no-space and 2fa forms, not dashboards" 'hit,hit,hit clean' "$VREGEX"
+  cat > "$T/typefacts.js" <<EOF
+const t = await taskSpace("tf" + Date.now());
+const p = await t.newPage();
+await p.goto("http://127.0.0.1:$PORT/typepage");
+const els = await p.elements();
+const short = els.elements.find(e => e.placeholder === "shortcode");
+const plain = els.elements.find(e => e.placeholder === "plainfield");
+const r1 = await p.type(short.id, "0123456789", { clear: true });
+const r2 = await p.type(plain.id, "abc", { clear: true });
+console.log("TYPEFACTS=" + JSON.stringify({ a: r1, b: r2 }));
+await t.finish({ keep: [] });
+EOF
+  TOUT=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 60 ./run.sh -f "$T/typefacts.js" 2>/dev/null)
+  check "type readback sees the maxlength cut" '"value_len":5' "$TOUT"
+  check "type readback flags the short value" '"value_short":1' "$TOUT"
+  check "type readback counts a full value" '"value_len":3' "$TOUT"
+  # --- check command (2026-11-30) ---
+  chk() { (cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 120 ./run.sh check "http://127.0.0.1:$PORT/checkpage" "$@" 2>/dev/null | grep '^%%CHAIN%%'); }
+  CK=$(chk '#cb1')
+  check "check turns an unchecked box on with one click" 'status=ok' "$CK"
+  check "check reports the change" 'changed=1 clicks=1' "$CK"
+  check "check reports kind and origin state" 'kind=checkbox was=off' "$CK"
+  CK=$(chk '#cb2')
+  check "check on an already-on box clicks nothing" 'clicks=0' "$CK"
+  check "check already-on reports was=on" 'was=on native=1' "$CK"
+  CK=$(chk '#cb2' --off)
+  check "check --off unchecks" 'want=off changed=1' "$CK"
+  CK=$(chk '#r1')
+  check "check selects a radio" 'kind=radio was=off' "$CK"
+  CK=$(chk '#r2' --off)
+  check "radio --off is refused before clicking" 'code=F-CHECK' "$CK"
+  check "radio refusal names itself" 'refuse=radio_cannot_uncheck' "$CK"
+  check "radio refusal clicked nothing" 'clicks=0' "$CK"
+  CK=$(chk '#cbd')
+  check "disabled box is refused as F-CHECK" 'refuse=check_disabled' "$CK"
+  CK=$(chk '#sw')
+  check "aria switch is driven and named" 'kind=switch' "$CK"
+  check "aria switch reports its facts" 'native=0 aria=1' "$CK"
+  check "aria switch changed" 'changed=1' "$CK"
+  CK=$(chk '#lab')
+  check "label target follows to its control" 'kind=checkbox was=off' "$CK"
+  CK=$(chk '#missing')
+  check "missing target is F-SELECTOR" 'code=F-SELECTOR' "$CK"
+  check "missing target names itself" 'refuse=element_not_found' "$CK"
+  (cd "$T" && ./run.sh check "http://127.0.0.1:$PORT/checkpage" '#cb1' --bogus >/dev/null 2>&1); CRC2=$?
+  check "check unknown option exits 2" 'rc=2' "rc=$CRC2"
 fi
 
 echo "----"
