@@ -8,7 +8,7 @@
 // the strings run.sh's retry greps for ("daemon.sock" / "ECONNREFUSED").
 import { connect } from 'node:net';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, openSync, statSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, openSync, statSync, rmSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 
@@ -66,6 +66,11 @@ async function ensureDaemon() {
     child.unref();
     for (let i = 0; i < 60; i++) {
       await sleep(250);
+      // Lock heartbeat (2026-11-30, adopted from pickle-ultra-browser
+      // 13차 A4): we HOLD the start lock during this wait, and the stale
+      // rule is 15s — without a refresh, a second client could read our
+      // live lock as stale and steal it mid-start. Refresh every ~2s.
+      if (i % 8 === 7) { try { utimesSync(START_LOCK, new Date(), new Date()); } catch {} }
       try { const s = await tryConnect(); s.destroy(); return; } catch {}
     }
     throw new Error('cdp-client: cannot connect to daemon.sock (ECONNREFUSED) — daemon did not start; see cdp-daemon.log');

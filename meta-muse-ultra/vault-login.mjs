@@ -56,7 +56,7 @@
 // (usage / origin_mismatch / unsafe_path / otp_file_*).
 import { connect } from 'node:net';
 import { spawn } from 'node:child_process';
-import { mkdirSync, openSync, writeFileSync, readFileSync, lstatSync, chmodSync, statSync, rmSync } from 'node:fs';
+import { mkdirSync, openSync, writeFileSync, readFileSync, lstatSync, chmodSync, statSync, rmSync, utimesSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { homedir } from 'node:os';
 
@@ -254,6 +254,11 @@ async function ensureDaemon() {
     child.unref();
     for (let i = 0; i < 120; i++) {
       await sleep(500);
+      // Lock heartbeat (2026-11-30, adopted from pickle-ultra-browser
+      // 13차 A4): this wait can run 60s while we HOLD the start lock,
+      // whose stale rule is 15s — refresh the mtime every ~2s so a
+      // second client does not steal a live lock and double-start.
+      if (i % 4 === 3) { try { utimesSync(START_LOCK, new Date(), new Date()); } catch {} }
       try { const s = await tryConnect(); s.destroy(); return; } catch {}
     }
     throw new Error('vault-login: cannot connect to cdp-daemon.sock');
@@ -292,7 +297,7 @@ const detectState = () => {
   const textHead = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 400);
   const hasCaptchaText = /additional security verification|captcha|보안문자|자동입력방지|영수증.*(금액|위치|개수|물음)|receipt was created digitally/i.test(textHead);
   const isCaptcha = !!captchaInput || (!hasPasswordField && hasCaptchaText);
-  const isVerify = !hasPasswordField && !isCaptcha && /해외 로그인 차단|본인확인이 필요|인증번호를? 입력|verification code|overseas login|2단계 인증|기기 확인|본인임을 인증|two-step verification|2-step verification|two-factor|device check|tap yes|알림에서 예를 탭/i.test(textHead);
+  const isVerify = !hasPasswordField && !isCaptcha && /해외 로그인 차단|본인확인이 필요|인증번호를? 입력|verification code|overseas login|2단계 인증|기기 확인|기기확인|본인임을 인증|two-step verification|2-step verification|two-factor|2fa|device check|tap yes|알림에서 예를 탭/i.test(textHead);
   return { url: location.href, title: document.title, hasPasswordField, authedSignal, isCaptcha, isVerify, textHead };
 };
 `;
