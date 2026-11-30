@@ -212,12 +212,31 @@ else
     M=$(stat -c '%a' "$f" 2>/dev/null || echo '?')
     case "$M" in 600|400) ;; *) OPEN="$OPEN ${f##*/}($M)" ;; esac
   done
+  # Directories too (2026-11-30, adopted from pickle-ultra-browser
+  # P-43): keys/ and entries/ at anything but 700 either expose the
+  # vault's shape to other users (group/other bits) or break storing
+  # (no owner write — a read-only directory is not "safer", it is
+  # broken). vault.py itself creates them 700.
+  DIROPEN=""; DIRBAD=""
+  for d in "$VAULT_DIR/keys" "$VAULT_DIR/entries"; do
+    [ -d "$d" ] || continue
+    DM=$(stat -c '%a' "$d" 2>/dev/null || echo '?')
+    case "$DM" in
+      700) ;;
+      ''|'?') DIRBAD="$DIRBAD ${d##*/}(?)" ;;
+      *)
+        if [ $(( (8#$DM) & 8#077 )) -ne 0 ]; then DIROPEN="$DIROPEN ${d##*/}($DM)"
+        else DIRBAD="$DIRBAD ${d##*/}($DM)"; fi ;;
+    esac
+  done
   if [ -n "$KEYOPEN" ]; then
     bad "vault-perms" "vault.key must be owner-only (0600): $KEYOPEN — anyone who can read the key can decrypt every entry" 1
-  elif [ -n "$OPEN" ]; then
-    bad "vault-perms" "vault files must be owner-only (0600); open:$OPEN" 0
+  elif [ -n "$OPEN" ] || [ -n "$DIROPEN" ]; then
+    bad "vault-perms" "vault files and directories must be owner-only (files 0600, dirs 0700); open:$OPEN$DIROPEN" 0
+  elif [ -n "$DIRBAD" ]; then
+    bad "vault-perms" "vault directories must be 0700 (owner needs write to store entries); odd:$DIRBAD" 0
   else
-    ok "vault-perms" "vault.key, entries and meta.json are owner-only"
+    ok "vault-perms" "vault.key, entries, meta.json and their directories are owner-only"
   fi
 fi
 
