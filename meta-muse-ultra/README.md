@@ -238,8 +238,8 @@ systemctl enable --now muse-ultra-api.service
 유닛 파일이 없거나 내용이 다르면 다시 쓰고, 두 서비스를 enable+active로
 맞춘다 (멱등). 감시는 에이전트 크론이 아니라 **훅 스크립트**
 (`watch-units.sh`, 5분 간격 폴링): 평상시엔 스크립트만 돌고, 이상이
-감지되면 스크립트가 직접 heal까지 실행한 뒤 보고용으로만 에이전트를
-깨운다. 수동 복구도 같은 스크립트 한 번이면 된다: `bash heal-units.sh` →
+감지되면 스크립트가 직접 heal까지 실행한다. 복구 성공은 로그에만 남고
+보고하지 않으며, 실패했을 때만 에이전트를 깨워 보고한다. 수동 복구도 같은 스크립트 한 번이면 된다: `bash heal-units.sh` →
 `HEALED`면 복구됨, `OK`면 이미 정상.
 
 ## 병렬 인스턴스 (instances.sh)
