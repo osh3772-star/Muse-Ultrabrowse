@@ -24,19 +24,26 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INTERVAL="${UB_KEEP_WARM_INTERVAL:-60}"
+# shellcheck source=instances.sh
+source "$HERE/instances.sh"
 mkdir -p "$HERE/.chain-state"
 touch "$HERE/.chain-state/keep"
-echo "keep-warm: resident mode on (interval ${INTERVAL}s)"
+echo "keep-warm: resident mode on (interval ${INTERVAL}s, instances: main $UB_WARM_INSTANCES)"
 while true; do
   touch "$HERE/.chain-state/keep"
-  ST=$(timeout 10 node "$HERE/cdp-client.mjs" --status 2>/dev/null || echo '{"daemon":"down"}')
-  case "$ST" in
-    *'"daemon":"down"'*|*'"chrome":"down"'*)
-      # chrome:"down" with the daemon up still means the next call pays
-      # the Chrome launch — warm forces a page open, which launches it.
-      echo "keep-warm: daemon/chrome not fully up — warming"
-      "$HERE/run.sh" warm || echo "keep-warm: warm failed, retry next cycle" >&2
-      ;;
-  esac
+  for inst in main $UB_WARM_INSTANCES; do
+    (
+      ub_inst_apply "$inst"
+      ST=$(timeout 10 node "$HERE/cdp-client.mjs" --status 2>/dev/null || echo '{"daemon":"down"}')
+      case "$ST" in
+        *'"daemon":"down"'*|*'"chrome":"down"'*)
+          # chrome:"down" with the daemon up still means the next call pays
+          # the Chrome launch — warm forces a page open, which launches it.
+          echo "keep-warm[$inst]: daemon/chrome not fully up — warming"
+          "$HERE/run.sh" warm || echo "keep-warm[$inst]: warm failed, retry next cycle" >&2
+          ;;
+      esac
+    )
+  done
   sleep "$INTERVAL"
 done

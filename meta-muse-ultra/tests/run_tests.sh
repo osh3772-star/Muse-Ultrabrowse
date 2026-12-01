@@ -40,7 +40,16 @@ sed -i "s/8931/$PORT/" "$T/server.py"
 sleep 1
 
 check() { # name expected-substr actual
-  if printf '%s' "$3" | grep -q "$2"; then PASS=$((PASS+1)); echo "PASS $1";
+  # Literal substring via bash glob, NOT `printf | grep -q`: under
+  # `set -o pipefail`, grep -q can exit on the match while printf is
+  # still writing, printf dies of SIGPIPE, and pipefail reports the
+  # pipeline as failed — a load-dependent phantom FAIL (seen
+  # 2026-12-01: 'cbx=not_editable' failed while present in the output,
+  # with three resident Chromes competing for 1.5 cores). Every
+  # expected string in this suite is a literal (no glob chars, no
+  # anchors; dots only inside IPs/URLs/filenames), so glob matching
+  # preserves the semantics exactly.
+  if [[ "$3" == *"$2"* ]]; then PASS=$((PASS+1)); echo "PASS $1";
   else FAIL=$((FAIL+1)); echo "FAIL $1 -- expected [$2], got: $3"; fi
 }
 l0() { (cd "$T" && env -u HTTPS_PROXY -u https_proxy ./fetch.sh "http://127.0.0.1:$PORT/$1" 2>/dev/null | grep '^%%CHAIN%%'); }
@@ -486,6 +495,17 @@ EOF
   check "api read rejects a non-URL" 'F-API-ARG' "$(curl -s -X POST -H "X-API-Key: $APIKEY" -H 'content-type: application/json' -d '{"url":"not-a-url"}' "$APIBASE/v1/read")"
   kill $(cat "$T/api.pid") 2>/dev/null || true
   fuser -k "$APIPORT/tcp" 2>/dev/null || true
+
+  # --- Parallel instances (2026-12-01): env bundles + isolation ---
+  check "instances env w1 pins its api port" 'UB_API_PORT=18766' "$(bash "$T/instances.sh" env w1)"
+  check "instances env w1 pins its cdp port" 'MUSE_ULTRA_CDP_PORT=19223' "$(bash "$T/instances.sh" env w1)"
+  check "instances env w2 pins its cdp port" 'MUSE_ULTRA_CDP_PORT=19224' "$(bash "$T/instances.sh" env w2)"
+  check "instances env rejects a bad name" 'unknown instance' "$(bash "$T/instances.sh" env nope 2>&1)"
+  IH="$T/inst-home"; mkdir -p "$IH"
+  HOME="$IH" bash "$T/instances.sh" run w1 warm >/dev/null 2>&1
+  check "instance w1 daemon reports its own profile" 'profile-w1' "$(HOME="$IH" bash "$T/instances.sh" run w1 status 2>/dev/null)"
+  check "instance w1 state dir is separate" 'yes' "$([ -S "$IH/.local/share/muse-ultra-browser-w1/cdp-daemon.sock" ] && echo yes || echo no)"
+  HOME="$IH" bash "$T/instances.sh" run w1 stop >/dev/null 2>&1
 fi
 
 echo "----"

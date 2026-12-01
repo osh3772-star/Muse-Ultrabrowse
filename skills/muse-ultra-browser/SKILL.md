@@ -267,6 +267,18 @@ VM 교체 시 유닛이 사라지니 README 복구 절차로 keeper와 함께 �
 - 자격증명은 API를 타지 않는다 — vault-login은 종전 CLI 절차 전용이다.
 - API가 있어도 호출 규칙은 같다: 외부 페이지 로드는 --fp, 막히면 체인 폴백.
 
+## 병렬 인스턴스 (2026-12-01)
+
+울트라는 인스턴스 3개까지 병렬로 돌릴 수 있다 (`instances.sh`가 레지스트리
+정본): main(CDP 19222·API 18765·상주), w1(19223·18766·상주),
+w2(19224·18767·온디맨드). 사용법: `instances.sh run w1 read --fp <url>`,
+인스턴스별 API는 자기 포트 + 자기 상태 디렉터리의 키로 부른다.
+
+- 세션은 프로필별 — 추가 인스턴스는 로그인 전까지 빈 브라우저다.
+- 병렬은 공개 페이지 수집용이다. 로그인 사이트는 세션 가진 인스턴스에서
+  순차로 (나가는 IP는 하나라 동시 버스트는 한 출처로 보인다).
+- keeper·heal-units.sh·자가복구 크론이 인스턴스 유닛까지 커버한다.
+
 ## 경로
 
 - 래퍼 디렉토리: `~/workspace/muse-ultra-browser-build/meta-muse-ultra/` (run.sh, batch.sh, fetch.sh, chain.sh, chrome-wrapper.sh, ub-config.sh,

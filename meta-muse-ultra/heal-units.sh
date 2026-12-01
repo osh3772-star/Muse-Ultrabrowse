@@ -3,14 +3,17 @@
 #
 # The keeper and API unit files live in /etc/systemd/system, which does
 # NOT survive a VM replacement (only the home directory persists). After
-# every replacement both services were silently gone until someone
+# every replacement the services were silently gone until someone
 # re-registered them by hand (happened twice on 2026-12-01 alone).
 #
-# This script is the recovery procedure, mechanized: it rewrites either
-# unit file when it is missing or differs from the canonical content
-# (this tree's absolute path substituted in), reloads systemd when
-# anything changed, and makes sure both services are enabled+active.
-# It is idempotent and safe to run at any time.
+# This script is the recovery procedure, mechanized: it rewrites any
+# unit file that is missing or differs from the canonical content,
+# reloads systemd when anything changed, and makes sure every service
+# is enabled+active. Units: the keeper (which warms every instance in
+# the instances.sh registry) plus one API unit per instance
+# (muse-ultra-api.service = main, muse-ultra-api-w1.service, ...),
+# each starting its instance through `instances.sh api <name>` so the
+# env bundle has a single source of truth. Idempotent; safe anytime.
 #
 # Output contract (for the watchdog cron):
 #   OK                — everything was already in place (stay silent)
@@ -20,14 +23,16 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 UNIT_DIR=/etc/systemd/system
 CHANGED=""
+# shellcheck source=instances.sh
+source "$HERE/instances.sh"
 
-write_unit() { # name dest
-  local name="$1" dest="$UNIT_DIR/$2" tmp
+write_unit() { # label dest
+  local label="$1" dest="$UNIT_DIR/$2" tmp
   tmp=$(mktemp)
   cat > "$tmp"
   if [ ! -f "$dest" ] || ! cmp -s "$tmp" "$dest"; then
     cp "$tmp" "$dest"
-    CHANGED="$CHANGED $name"
+    CHANGED="$CHANGED $label"
   fi
   rm -f "$tmp"
 }
@@ -50,9 +55,13 @@ RestartSec=5
 WantedBy=multi-user.target
 EOF
 
-write_unit api muse-ultra-api.service <<EOF
+UNITS="muse-ultra-keeper.service"
+for inst in main $UB_INSTANCES; do
+  if [ "$inst" = main ]; then unit=muse-ultra-api.service; else unit="muse-ultra-api-$inst.service"; fi
+  UNITS="$UNITS $unit"
+  write_unit "api-$inst" "$unit" <<EOF
 [Unit]
-Description=Muse Ultra local HTTP API (127.0.0.1:18765)
+Description=Muse Ultra local HTTP API, instance $inst (see instances.sh for its port)
 After=network.target muse-ultra-keeper.service
 
 [Service]
@@ -60,19 +69,22 @@ Type=simple
 WorkingDirectory=$HERE
 Environment=PATH=/usr/bin:/home/hatch/.local/bin:/usr/local/bin:/bin
 Environment=HOME=/home/hatch
-ExecStart=/usr/bin/node $HERE/api-server.mjs
+ExecStart=$HERE/instances.sh api $inst
 Restart=always
 RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
 EOF
+done
 
 [ -n "$CHANGED" ] && systemctl daemon-reload
-systemctl enable --now muse-ultra-keeper.service muse-ultra-api.service >/dev/null 2>&1 || true
+# shellcheck disable=SC2086
+systemctl enable --now $UNITS >/dev/null 2>&1 || true
 
 FAIL=""
-for s in muse-ultra-keeper.service muse-ultra-api.service; do
+# shellcheck disable=SC2086
+for s in $UNITS; do
   systemctl is-active --quiet "$s" || FAIL="$FAIL $s"
 done
 

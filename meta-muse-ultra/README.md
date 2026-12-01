@@ -241,6 +241,40 @@ systemctl enable --now muse-ultra-api.service
 수동 복구도 같은 스크립트 한 번이면 된다: `bash heal-units.sh` →
 `HEALED`면 복구됨, `OK`면 이미 정상.
 
+## 병렬 인스턴스 (instances.sh)
+
+인스턴스 = 데몬 + 크롬 + 영속 프로필 묶음이고, 구분은 전부 환경변수
+번들이다 (`MUSE_ULTRA_STATE_DIR`·`MUSE_ULTRA_PROFILE`·
+`MUSE_ULTRA_CDP_PORT`·`UB_API_PORT`). 레지스트리는 `instances.sh`가
+정본이다:
+
+| 이름 | CDP 포트 | API 포트 | 프로필 | 상주 |
+|---|---|---|---|---|
+| main | 19222 | 18765 | `profile` | 상주 |
+| w1 | 19223 | 18766 | `profile-w1` | 상주 |
+| w2 | 19224 | 18767 | `profile-w2` | 온디맨드 (첫 호출 시 콜드 ~8초) |
+
+```bash
+./instances.sh list                    # 이름·포트·인스턴스별 상태
+./instances.sh run w1 read --fp <url>  # 해당 인스턴스로 run.sh 실행
+./instances.sh run w1 api --gen-key    # 인스턴스별 API 키 생성
+```
+
+- **세션은 프로필별이다**: 추가 인스턴스는 로그인하기 전까지 빈
+  브라우저다. vault-login도 인스턴스별로 따로 한다.
+- **용도 구분**: 병렬은 공개 페이지 수집용. 로그인 사이트는 세션을
+  가진 인스턴스에서 순차로 — 인스턴스를 나눠도 나가는 IP는 하나라
+  동시 버스트는 한 출처로 보인다.
+- **메모리**: 크롬 3개 상주 시 RSS 합계 ~3.6GB (이 VM ~8GB에서 실측)
+  라 w2는 온디맨드로 뒀다. 상주 구성은 `instances.sh`의
+  `UB_WARM_INSTANCES`가 정한다.
+- keeper가 상주 인스턴스를 데몬+크롬까지 데워두고, API 유닛은
+  인스턴스별로 있으며(`muse-ultra-api-w1.service` 등) heal-units.sh가
+  전부 복구 대상에 포함한다.
+- 실측 (2026-12-01): 3개 인스턴스 동시 read 전부 성공, 벽시계 3.1초
+  (순차면 ~9초). example.net·iana.org는 인스턴스와 무관하게 이 VM
+  출구에서 ~31초 타임아웃으로 닿지 않았다 (main에서도 동일).
+
 ## 알려진 quirk
 - run.sh에 JS를 printf 파이프로 넘기던 초기 방식은 muse-ultra-browser 클라이언트가 종료되지 않는 행(hang)이
   있었다 (출력은 완료됨). 임시파일 리다이렉트로 교체해 해결 (2026-11-20). 직접 호출 시에도

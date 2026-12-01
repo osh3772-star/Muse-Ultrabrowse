@@ -323,6 +323,14 @@ else
   bad "api" "api-server.mjs fails node --check" 0
 fi
 
+# --- parallel instances (2026-12-01): registry parses, bundles pin ports ---
+if bash "$HERE/instances.sh" env w1 2>/dev/null | grep -q '^UB_API_PORT=18766$' \
+   && bash "$HERE/instances.sh" env w2 2>/dev/null | grep -q '^MUSE_ULTRA_CDP_PORT=19224$'; then
+  ok "instances" "registry valid (main + w1 + w2; keeper warms main + w1, w2 on-demand)"
+else
+  bad "instances" "instances.sh registry broken" 0
+fi
+
 echo "----"
 echo "doctor: PASS=$NPASS FAIL=$NFAIL SKIP=$NSKIP WARN=$NWARN critical-failures=$NCRIT"
 [ "$NCRIT" = 0 ]
