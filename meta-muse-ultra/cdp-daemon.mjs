@@ -367,13 +367,14 @@ const SNAPSHOT_SCRIPT = `(() => {
   const out = [];
   let n = 0;
   let truncated = false;
+  let notShown = 0;
   for (const el of document.querySelectorAll(SELECTOR)) {
     const rect = el.getBoundingClientRect();
     const style = window.getComputedStyle(el);
     if (style.display === 'none' || style.visibility === 'hidden') continue;
     if (rect.width === 0 && rect.height === 0) continue;
     n += 1;
-    if (n > ${MAX_SNAPSHOT_ELEMENTS}) { truncated = true; break; }
+    if (n > ${MAX_SNAPSHOT_ELEMENTS}) { truncated = true; notShown += 1; continue; }
     const id = 'e' + n;
     el.setAttribute(ATTR, id);
     const item = {
@@ -390,7 +391,13 @@ const SNAPSHOT_SCRIPT = `(() => {
     if (label) item.label = label.slice(0, 120);
     const placeholder = el.getAttribute('placeholder');
     if (placeholder) item.placeholder = placeholder.slice(0, 120);
-    if (el.tagName === 'A' && el.href) item.href = el.href.slice(0, 300);
+    if (el.tagName === 'A' && el.href) {
+      item.href = el.href.slice(0, 300);
+      // href_len (2026-12-01, adopted from pickle-ultra-browser P-52):
+      // when the 300-char payload cap cuts a link, keep its true length
+      // so a caller can tell "short link" from "cut link".
+      if (el.href.length > 300) item.href_len = el.href.length;
+    }
     if ((el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && type !== 'password') {
       if (el.value) item.value = String(el.value).slice(0, 200);
     }
@@ -399,7 +406,7 @@ const SNAPSHOT_SCRIPT = `(() => {
     if (el.disabled) item.disabled = true;
     out.push(item);
   }
-  return { url: location.href, title: document.title, elements: out, truncated };
+  return { url: location.href, title: document.title, elements: out, truncated, not_shown: notShown };
 })()`;
 
 function buildRectScript(ref) {
@@ -623,7 +630,13 @@ class UBPage {
     });
     if (r.exceptionDetails) {
       const msg = (r.exceptionDetails.exception && (r.exceptionDetails.exception.description || r.exceptionDetails.exception.value)) || r.exceptionDetails.text || 'page evaluation failed';
-      throw new Error(String(msg).slice(0, 500));
+      const text = String(msg).slice(0, 500);
+      // Invalid-selector naming (2026-12-01, adopted from pickle-ultra-
+      // browser 17차 sel-name): a malformed CSS selector is the caller's
+      // bug, not a network or page failure — name it so callers can
+      // answer F-SELECTOR instead of F-NET.
+      if (/not a valid selector/i.test(text)) throw new Error('invalid_selector: ' + text);
+      throw new Error(text);
     }
     return r.result ? r.result.value : undefined;
   }
@@ -901,12 +914,56 @@ class UBPage {
         'or hand off per chain rules (code F-AUTH)');
     }
   }
+  // Editable guard (2026-12-01, adopted from pickle-ultra-browser
+  // P-51): type()/typeText() used to report success against fields that
+  // cannot take text at all — a disabled or read-only input, a checkbox,
+  // a <select>, a plain container. insertText into such a target goes
+  // nowhere and the caller read "typed" as fact. The check reads the
+  // FOCUSED element's live properties (same posture as the password
+  // guard: properties, not attribute spellings) and refuses BEFORE any
+  // text is inserted, with the reason named. FAIL-CLOSED like the
+  // password guard: when the check itself cannot run, typing is refused
+  // — a mid-navigation page has no meaningful typing target anyway.
+  async assertEditableField() {
+    let f = null;
+    try {
+      f = await this.evaluate(() => {
+        const el = document.activeElement;
+        if (!el || el === document.body || el === document.documentElement) return { tag: 'none' };
+        return {
+          tag: el.tagName.toLowerCase(),
+          type: String(el.type || '').toLowerCase(),
+          disabled: !!el.disabled,
+          readOnly: !!el.readOnly,
+          contentEditable: !!el.isContentEditable,
+        };
+      });
+    } catch { f = null; }
+    const refuse = (why) => {
+      throw new Error('not_editable: ' + why + ' — the focused element cannot take text; ' +
+        'focus an editable field first (code F-SELECTOR)');
+    };
+    if (!f) refuse('check_failed');
+    if (f.tag === 'none') refuse('no_editable_focus');
+    if (f.disabled) refuse('disabled ' + f.tag);
+    if (f.readOnly) refuse('readonly ' + f.tag);
+    if (f.contentEditable) return;
+    if (f.tag === 'textarea') return;
+    if (f.tag === 'input') {
+      const TEXT_TYPES = ['', 'text', 'search', 'url', 'tel', 'email', 'number',
+        'date', 'datetime-local', 'month', 'week', 'time'];
+      if (TEXT_TYPES.includes(f.type)) return;
+      refuse('input type=' + (f.type || 'unknown'));
+    }
+    refuse(f.tag);
+  }
   // type(ref, text, {clear:true}) focuses ref, optionally clears it
   // (Ctrl+A + Backspace, as in chromeControl), then inserts text as real
   // input via Input.insertText.
   async type(ref, text, opts = {}) {
     await this.focus(ref);
     await this.assertNotPasswordField();
+    await this.assertEditableField();
     if (opts && opts.clear) {
       await this.dispatchKey({ key: 'a', code: 'KeyA', vk: 65 }, 2, 'keyDown');
       await this.dispatchKey({ key: 'a', code: 'KeyA', vk: 65 }, 2, 'keyUp');
@@ -935,6 +992,7 @@ class UBPage {
   }
   async typeText(text) {
     await this.assertNotPasswordField();
+    await this.assertEditableField();
     await this.cdp('Input.insertText', { text: String(text) });
     return { chars: String(text).length };
   }
@@ -965,8 +1023,19 @@ class UBPage {
     const want = (opts && opts.want === 'off') ? 'off' : 'on';
     const waitMs = Math.max(0, Number((opts && opts.waitMs) || 400));
     const before = await this.docState().catch(() => null);
-    const f0 = await this.checkFacts(ref);
     const base = { want, clicks: 0, changed: 0 };
+    let f0;
+    try {
+      f0 = await this.checkFacts(ref);
+    } catch (e) {
+      // A malformed selector is a caller bug with its own name
+      // (2026-12-01, sel-name): refuse it as invalid_selector so
+      // check.sh answers F-SELECTOR, not a generic failure.
+      if (e && String(e.message || e).startsWith('invalid_selector:')) {
+        return { ...base, ok: false, refuse: 'invalid_selector', check: 'gone', was: 'gone', kind: '', native: 0, aria: 0, mixed: 0 };
+      }
+      throw e;
+    }
     if (!f0 || !f0.found) return { ...base, ok: false, refuse: 'element_not_found', check: 'gone', was: 'gone', kind: '', native: 0, aria: 0, mixed: 0 };
     const facts = { kind: f0.kind || '', native: f0.native, aria: f0.aria };
     const was = f0.mixed ? 'mixed' : (f0.checked ? 'on' : 'off');

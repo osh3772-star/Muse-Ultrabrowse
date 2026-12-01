@@ -108,7 +108,7 @@ def b(k):
 status = "ok" if r.get("ok") else "fail"
 if status == "ok":
     code = "-"
-elif r.get("refuse") in ("element_not_found", "verify_gone"):
+elif r.get("refuse") in ("element_not_found", "verify_gone", "invalid_selector"):
     code = "F-SELECTOR"
 else:
     code = "F-CHECK"

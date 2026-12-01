@@ -424,7 +424,9 @@ EOF
   # Failure -> result line ONLY (no body: block pages/empty shells are wasted
   # tokens), exit 1. UB_DEBUG=1 sends the failed body to stderr for diagnosis.
   if [ $RC -ne 0 ]; then
-    if [ $RC -eq 124 ]; then CODE=F-TIMEOUT; else CODE=F-NET; fi
+    if [ $RC -eq 124 ]; then CODE=F-TIMEOUT;
+    elif grep -q 'invalid_selector:' "$RAW" 2>/dev/null; then CODE=F-SELECTOR;
+    else CODE=F-NET; fi
     head -30 "$RAW" >&2
     result_line "$MODE" fail "$CODE" 0 "$VIA"
     exit 1

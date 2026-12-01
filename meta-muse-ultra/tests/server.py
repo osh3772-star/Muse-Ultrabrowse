@@ -61,6 +61,12 @@ PAGES = {
  "/throttle": (200, "<html><head><title>Too many requests</title></head><body><p>Too many requests. Please slow down and try again shortly.</p></body></html>"),
  "/dialog": (200, "<html><head><title>Dialog</title></head><body><button id=\"ask\" onclick=\"var r = confirm('Proceed?'); document.getElementById('marker').textContent = 'answer-' + r;\">Ask me</button><div id=\"marker\">pending</div></body></html>"),
  "/typepage": (200, "<html><head><title>Type</title></head><body><input id=\"short\" type=\"text\" maxlength=\"5\" placeholder=\"shortcode\"><input id=\"plain\" type=\"text\" placeholder=\"plainfield\"></body></html>"),
+ "/editpage": (200, "<html><head><title>Edit</title></head><body>"
+   "<input type=\"text\" id=\"dis\" disabled><input type=\"text\" id=\"ro\" readonly>"
+   "<input type=\"checkbox\" id=\"cbx\"><select id=\"sel\"><option>a</option></select>"
+   "<div id=\"ce\" contenteditable=\"true\" style=\"min-height:20px\"></div>"
+   "<a id=\"longlink\" href=\"http://127.0.0.1/p?" + "x" * 400 + "\">long</a>"
+   "</body></html>"),
  "/checkpage": (200, "<html><head><title>Check</title></head><body>"
    "<input type=\"checkbox\" id=\"cb1\"><input type=\"checkbox\" id=\"cb2\" checked>"
    "<input type=\"radio\" name=\"r\" id=\"r1\"><input type=\"radio\" name=\"r\" id=\"r2\" checked>"

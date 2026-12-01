@@ -397,6 +397,43 @@ EOF
   check "type readback sees the maxlength cut" '"value_len":5' "$TOUT"
   check "type readback flags the short value" '"value_short":1' "$TOUT"
   check "type readback counts a full value" '"value_len":3' "$TOUT"
+  # --- editable guard + href_len + not_shown + invalid selector (2026-12-01) ---
+  cat > "$T/editguard.js" <<EOF
+const t = await taskSpace("eg" + Date.now());
+const p = await t.newPage();
+await p.goto("http://127.0.0.1:$PORT/editpage");
+const attempt = async (ref) => {
+  try { await p.type(ref, "x"); return "typed"; }
+  catch (e) { return String((e && e.message) || e).includes("not_editable") ? "not_editable" : "other"; }
+};
+const dis = await attempt("#dis");
+const ro = await attempt("#ro");
+const cbx = await attempt("#cbx");
+const sel = await attempt("#sel");
+let ce = "other";
+try { await p.type("#ce", "hello"); ce = await p.evaluate(() => document.querySelector("#ce").textContent.includes("hello") ? "typed" : "empty"); }
+catch (e) { ce = "ERR"; }
+const els = await p.elements();
+const link = els.elements.find(e => e.href && e.href.includes("/p?"));
+await p.evaluate(() => { for (let i = 0; i < 305; i++) { const a = document.createElement("a"); a.href = "#x" + i; a.textContent = "L" + i; a.style.display = "block"; document.body.appendChild(a); } });
+const els2 = await p.elements();
+let selErr = "other";
+try { await p.click("div[["); } catch (e) { selErr = String((e && e.message) || e).includes("invalid_selector") ? "invalid_selector" : "other"; }
+console.log("EDITGUARD dis=" + dis + " ro=" + ro + " cbx=" + cbx + " sel=" + sel + " ce=" + ce
+  + " href_len=" + (link ? link.href_len : "none")
+  + " not_shown=" + (els2.not_shown >= 5 ? "many" : String(els2.not_shown))
+  + " selerr=" + selErr);
+await t.finish({ keep: [] });
+EOF
+  EOUT=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 60 ./run.sh -f "$T/editguard.js" 2>/dev/null)
+  check "type refuses a disabled field" 'dis=not_editable' "$EOUT"
+  check "type refuses a readonly field" 'ro=not_editable' "$EOUT"
+  check "type refuses a checkbox" 'cbx=not_editable' "$EOUT"
+  check "type refuses a select" 'sel=not_editable' "$EOUT"
+  check "type still types into contenteditable" 'ce=typed' "$EOUT"
+  check "elements reports the true length of a cut href" 'href_len=4' "$EOUT"
+  check "elements counts what the cap did not show" 'not_shown=many' "$EOUT"
+  check "a malformed selector is named invalid_selector" 'selerr=invalid_selector' "$EOUT"
   # --- check command (2026-11-30) ---
   chk() { (cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 120 ./run.sh check "http://127.0.0.1:$PORT/checkpage" "$@" 2>/dev/null | grep '^%%CHAIN%%'); }
   CK=$(chk '#cb1')
@@ -425,6 +462,9 @@ EOF
   CK=$(chk '#missing')
   check "missing target is F-SELECTOR" 'code=F-SELECTOR' "$CK"
   check "missing target names itself" 'refuse=element_not_found' "$CK"
+  CK=$(chk 'div[[')
+  check "malformed selector is F-SELECTOR" 'code=F-SELECTOR' "$CK"
+  check "malformed selector names itself" 'refuse=invalid_selector' "$CK"
   (cd "$T" && ./run.sh check "http://127.0.0.1:$PORT/checkpage" '#cb1' --bogus >/dev/null 2>&1); CRC2=$?
   check "check unknown option exits 2" 'rc=2' "rc=$CRC2"
 fi
