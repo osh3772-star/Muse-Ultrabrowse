@@ -234,6 +234,13 @@ systemctl daemon-reload
 systemctl enable --now muse-ultra-api.service
 ```
 
+자가복구 (2026-12-01): 위 재등록 절차를 기계화한 `heal-units.sh`가 있다 —
+유닛 파일이 없거나 내용이 다르면 다시 쓰고, 두 서비스를 enable+active로
+맞춘다 (멱등). VM 교체 뒤에도 살아남는 스케줄 작업 `ultra-units-self-heal`
+(30분 간격)이 이 스크립트를 돌려, 복구가 실제로 일어난 경우에만 보고한다.
+수동 복구도 같은 스크립트 한 번이면 된다: `bash heal-units.sh` →
+`HEALED`면 복구됨, `OK`면 이미 정상.
+
 ## 알려진 quirk
 - run.sh에 JS를 printf 파이프로 넘기던 초기 방식은 muse-ultra-browser 클라이언트가 종료되지 않는 행(hang)이
   있었다 (출력은 완료됨). 임시파일 리다이렉트로 교체해 해결 (2026-11-20). 직접 호출 시에도
