@@ -236,9 +236,10 @@ systemctl enable --now muse-ultra-api.service
 
 자가복구 (2026-12-01): 위 재등록 절차를 기계화한 `heal-units.sh`가 있다 —
 유닛 파일이 없거나 내용이 다르면 다시 쓰고, 두 서비스를 enable+active로
-맞춘다 (멱등). VM 교체 뒤에도 살아남는 스케줄 작업 `ultra-units-self-heal`
-(30분 간격)이 이 스크립트를 돌려, 복구가 실제로 일어난 경우에만 보고한다.
-수동 복구도 같은 스크립트 한 번이면 된다: `bash heal-units.sh` →
+맞춘다 (멱등). 감시는 에이전트 크론이 아니라 **훅 스크립트**
+(`watch-units.sh`, 5분 간격 폴링): 평상시엔 스크립트만 돌고, 이상이
+감지되면 스크립트가 직접 heal까지 실행한 뒤 보고용으로만 에이전트를
+깨운다. 수동 복구도 같은 스크립트 한 번이면 된다: `bash heal-units.sh` →
 `HEALED`면 복구됨, `OK`면 이미 정상.
 
 ## 병렬 인스턴스 (instances.sh)

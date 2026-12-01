@@ -15,7 +15,7 @@
 # each starting its instance through `instances.sh api <name>` so the
 # env bundle has a single source of truth. Idempotent; safe anytime.
 #
-# Output contract (for the watchdog cron):
+# Output contract (for the watchdog hook's poll script, watch-units.sh):
 #   OK                — everything was already in place (stay silent)
 #   HEALED <details>  — something had to be restored
 #   FAILED <details>  — a service is still not active afterwards
