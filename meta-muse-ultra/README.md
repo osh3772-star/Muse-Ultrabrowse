@@ -150,6 +150,49 @@ read(full_page) 52.8초, full_page 스냅샷 단독 28.8초, **뷰포트 스냅�
 스크롤 분할은 합계가 오히려 커져 성립하지 않는다. 비용의 본체는 하네스
 스냅샷 생성이라 래퍼 층에서 고칠 수 없다 — 현 상태 유지.
 
+## 데몬 상주 (keep-warm) — 콜드 스타트 제거
+
+`keep-warm.sh`가 데몬과 Chrome을 상주시킨다: 60초마다 상태를 확인하고
+keep 플래그를 유지해 idle 자동 종료를 막으며, 데몬이 죽거나 Chrome만
+내려가 있으면 다시 데운다. 실측: 콜드 read 약 8초 → 상주 약 2.4초.
+systemd 서비스 `muse-ultra-keeper` (Restart=always, enable)로 돌린다.
+
+**주의 — VM이 교체되면 서비스가 사라진다.** 유닛 파일은
+`/etc/systemd/system/`에 있는데 이 경로는 VM 교체 때 보존되지 않는다
+(홈 디렉터리만 남는다). 교체 후에는 아래 절차로 재등록해야 상주가
+복구된다. 서비스가 없다고 데몬이 망가진 건 아니다 — 첫 호출이 평소대로
+콜드 스타트로 띄운다.
+
+```bash
+cat > /etc/systemd/system/muse-ultra-keeper.service <<'EOF'
+[Unit]
+Description=Muse Ultra daemon keep-warm (resident, no cold start)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=<이 트리의 절대경로>
+Environment=PATH=/usr/bin:/home/hatch/.local/bin:/usr/local/bin:/bin
+Environment=HOME=/home/hatch
+ExecStart=<이 트리의 절대경로>/keep-warm.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable --now muse-ultra-keeper.service
+systemctl is-active muse-ultra-keeper.service   # active 확인
+./run.sh status                                   # chrome:"up" 확인
+```
+
+유닛에 `User=`를 넣지 마라 — 이 VM에서는 systemd가 로그인 사용자를
+resolve하지 못해 217/USER로 죽는다 (모든 울트라 호출과 같은 사용자,
+root + HOME=/home/hatch로 동작하는 것이 이 설치의 정상 형태다).
+상주를 끄려면 서비스를 먼저 정지하고 `run.sh resume`을 실행한다 —
+키퍼가 도는 동안 resume 하면 키퍼가 keep 플래그를 다시 세운다.
+
 ## 알려진 quirk
 - run.sh에 JS를 printf 파이프로 넘기던 초기 방식은 muse-ultra-browser 클라이언트가 종료되지 않는 행(hang)이
   있었다 (출력은 완료됨). 임시파일 리다이렉트로 교체해 해결 (2026-11-20). 직접 호출 시에도

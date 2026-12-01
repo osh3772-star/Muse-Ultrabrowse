@@ -31,8 +31,10 @@ while true; do
   touch "$HERE/.chain-state/keep"
   ST=$(timeout 10 node "$HERE/cdp-client.mjs" --status 2>/dev/null || echo '{"daemon":"down"}')
   case "$ST" in
-    *'"daemon":"down"'*)
-      echo "keep-warm: daemon down — warming"
+    *'"daemon":"down"'*|*'"chrome":"down"'*)
+      # chrome:"down" with the daemon up still means the next call pays
+      # the Chrome launch — warm forces a page open, which launches it.
+      echo "keep-warm: daemon/chrome not fully up — warming"
       "$HERE/run.sh" warm || echo "keep-warm: warm failed, retry next cycle" >&2
       ;;
   esac
