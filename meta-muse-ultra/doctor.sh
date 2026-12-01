@@ -312,6 +312,17 @@ else
   skip "smoke" "not run (pass --smoke for a temp-daemon eval round-trip)"
 fi
 
+# --- api server (2026-12-01): file parses; key presence is informational ---
+if node --check "$HERE/api-server.mjs" 2>/dev/null; then
+  if [ -f "$MUSE_ULTRA_STATE_DIR/api-key" ]; then
+    ok "api" "api-server.mjs parses; access key present (API ready)"
+  else
+    ok "api" "api-server.mjs parses; no access key yet (run: run.sh api --gen-key)"
+  fi
+else
+  bad "api" "api-server.mjs fails node --check" 0
+fi
+
 echo "----"
 echo "doctor: PASS=$NPASS FAIL=$NFAIL SKIP=$NSKIP WARN=$NWARN critical-failures=$NCRIT"
 [ "$NCRIT" = 0 ]

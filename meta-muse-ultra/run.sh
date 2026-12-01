@@ -111,6 +111,7 @@ case "${1:-}" in
   batch) shift; exec "$HERE/batch.sh" "$@" ;;
   pdf) shift; exec "$HERE/pdf.sh" "$@" ;;
   check) shift; exec "$HERE/check.sh" "$@" ;;
+  api) shift; exec node "$HERE/api-server.mjs" "$@" ;;
 esac
 
 START=$(date +%s.%N)

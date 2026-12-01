@@ -467,6 +467,25 @@ EOF
   check "malformed selector names itself" 'refuse=invalid_selector' "$CK"
   (cd "$T" && ./run.sh check "http://127.0.0.1:$PORT/checkpage" '#cb1' --bogus >/dev/null 2>&1); CRC2=$?
   check "check unknown option exits 2" 'rc=2' "rc=$CRC2"
+
+  # --- API server (2026-12-01): access-key auth + run.sh reuse ---
+  APIPORT=18777
+  APIBASE="http://127.0.0.1:$APIPORT"
+  fuser -k "$APIPORT/tcp" 2>/dev/null || true
+  sleep 0.5
+  (cd "$T" && ./run.sh api --gen-key >/dev/null 2>&1)
+  check "api gen-key creates the key file" 'yes' "$([ -f "$MUSE_ULTRA_STATE_DIR/api-key" ] && echo yes || echo no)"
+  APIKEY=$(cat "$MUSE_ULTRA_STATE_DIR/api-key")
+  (cd "$T" && env -u HTTPS_PROXY -u https_proxy UB_API_PORT=$APIPORT node api-server.mjs >/dev/null 2>&1 & echo $! > "$T/api.pid")
+  for i in $(seq 1 20); do curl -s -o /dev/null "$APIBASE/v1/status" && break || sleep 0.5; done
+  check "api without a key is 401" 'F-API-AUTH' "$(curl -s "$APIBASE/v1/status")"
+  check "api with a wrong key is 401" 'F-API-AUTH' "$(curl -s -H 'X-API-Key: wrong' "$APIBASE/v1/status")"
+  check "api status with the key" '"ok":true' "$(curl -s -H "X-API-Key: $APIKEY" "$APIBASE/v1/status")"
+  check "api read returns the fixture body" '"ok":true' "$(curl -s -X POST -H "X-API-Key: $APIKEY" -H 'content-type: application/json' -d "{\"url\":\"http://127.0.0.1:$PORT/longdoc\"}" "$APIBASE/v1/read")"
+  check "api run executes a daemon script" 'api-run-ok' "$(curl -s -X POST -H "X-API-Key: $APIKEY" -H 'content-type: application/json' -d '{"script":"console.log(\"api-run-ok\");"}' "$APIBASE/v1/run")"
+  check "api read rejects a non-URL" 'F-API-ARG' "$(curl -s -X POST -H "X-API-Key: $APIKEY" -H 'content-type: application/json' -d '{"url":"not-a-url"}' "$APIBASE/v1/read")"
+  kill $(cat "$T/api.pid") 2>/dev/null || true
+  fuser -k "$APIPORT/tcp" 2>/dev/null || true
 fi
 
 echo "----"

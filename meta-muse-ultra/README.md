@@ -193,6 +193,47 @@ root + HOME=/home/hatch로 동작하는 것이 이 설치의 정상 형태다).
 상주를 끄려면 서비스를 먼저 정지하고 `run.sh resume`을 실행한다 —
 키퍼가 도는 동안 resume 하면 키퍼가 keep 플래그를 다시 세운다.
 
+## 로컬 HTTP API (2026-12-01)
+
+같은 머신의 다른 에이전트·프로그램이 셸 없이 울트라를 부르는 통로.
+`api-server.mjs`가 127.0.0.1:18765에서 듣는 얇은 층으로, 인증·검증·동시성
+큐(2)·HTTP↔기존 CLI 변환만 한다. 페이지 로직은 재구현하지 않고
+read/open/check는 `run.sh`를, run은 `cdp-client.mjs`를 그대로 쓴다.
+
+- 인증: 액세스 키 (`X-API-Key` 헤더 또는 `Authorization: Bearer`).
+  키는 상태 디렉터리의 `api-key` 파일(0600)에 있고 `run.sh api --gen-key`로
+  만든다. 키 값은 로그·레포에 남기지 않는다.
+- 엔드포인트: `GET /v1/status`, `POST /v1/read {url}` (**--fp 고정, 해제
+  파라미터 없음**), `POST /v1/open {url}`, `POST /v1/check {url, target, off?, waitMs?}`,
+  `POST /v1/run {script}`, 비동기는 `{async:true}` → `GET /v1/jobs/<id>`.
+  실패는 체인의 F-코드(F-AUTH·F-BOT 등)를 그대로 돌려준다.
+- 자격증명은 API를 타지 않는다 — vault-login 엔드포인트는 없다.
+- 상주: systemd `muse-ultra-api` (keeper와 같은 방식). **이 유닛도 VM
+  교체 때 사라진다** — keeper 재등록과 함께 아래로 복구한다.
+
+```bash
+cat > /etc/systemd/system/muse-ultra-api.service <<'EOF'
+[Unit]
+Description=Muse Ultra local HTTP API (127.0.0.1:18765)
+After=network.target muse-ultra-keeper.service
+
+[Service]
+Type=simple
+WorkingDirectory=<이 트리의 절대경로>
+Environment=PATH=/usr/bin:/home/hatch/.local/bin:/usr/local/bin:/bin
+Environment=HOME=/home/hatch
+ExecStart=/usr/bin/node <이 트리의 절대경로>/api-server.mjs
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+./run.sh api --gen-key   # 키가 없을 때만 생성
+systemctl daemon-reload
+systemctl enable --now muse-ultra-api.service
+```
+
 ## 알려진 quirk
 - run.sh에 JS를 printf 파이프로 넘기던 초기 방식은 muse-ultra-browser 클라이언트가 종료되지 않는 행(hang)이
   있었다 (출력은 완료됨). 임시파일 리다이렉트로 교체해 해결 (2026-11-20). 직접 호출 시에도
