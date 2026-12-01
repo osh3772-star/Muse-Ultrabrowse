@@ -29,8 +29,9 @@ case "${1:-}" in
   *) echo "usage: doctor.sh [--smoke]" >&2; exit 2 ;;
 esac
 
-NPASS=0; NFAIL=0; NSKIP=0; NCRIT=0
+NPASS=0; NFAIL=0; NSKIP=0; NCRIT=0; NWARN=0
 ok()   { NPASS=$((NPASS+1)); printf 'PASS  %-12s %s\n' "$1" "$2"; }
+warn() { NWARN=$((NWARN+1)); printf 'WARN  %-12s %s\n' "$1" "$2"; }
 bad()  { NFAIL=$((NFAIL+1)); [ "${3:-0}" = 1 ] && NCRIT=$((NCRIT+1)); printf 'FAIL  %-12s %s\n' "$1" "$2"; }
 skip() { NSKIP=$((NSKIP+1)); printf 'SKIP  %-12s %s\n' "$1" "$2"; }
 
@@ -81,6 +82,26 @@ if [ -n "$UB_PROXY_CA" ]; then
     bad "proxy-ca" "openssl missing — CA fingerprint compare unavailable (NSS DB would rebuild on every launch)"
   else CA_FILE_OK=1; ok "proxy-ca" "$UB_PROXY_CA (certutil + openssl present)"; fi
 else skip "proxy-ca" "no proxy CA configured — NSS preparation is skipped by design"; fi
+
+# --- Process slots (2026-12-01, adopted from pickle-ultra-browser ---
+# P-56): "can a browser still launch on this host?" When the uid's
+# RLIMIT_NPROC thread budget is spent, a launch dies with pthread_create
+# EAGAIN / Cannot fork and the running command reports F-NET/F-JS — a
+# wrong name for a host condition. The arithmetic lives in
+# procs-budget.mjs; this section only renders its verdict. Never a
+# failure: a busy host is a condition to report, not a broken install.
+if command -v node >/dev/null 2>&1 && [ -f "$HERE/procs-budget.mjs" ]; then
+  PROC_LINE="$(node "$HERE/procs-budget.mjs" --doctor 2>/dev/null || true)"
+  PROC_LEVEL="$(printf '%s' "$PROC_LINE" | cut -f1)"
+  PROC_TEXT="$(printf '%s' "$PROC_LINE" | cut -f2-)"
+  case "$PROC_LEVEL" in
+    PASS) ok "procs" "${PROC_TEXT:-process slots available}" ;;
+    WARN) warn "procs" "${PROC_TEXT:-this host is tight on process slots}" ;;
+    *)    skip "procs" "${PROC_TEXT:-process budget not measurable on this host}" ;;
+  esac
+else
+  skip "procs" "node or procs-budget.mjs not found — budget not computed"
+fi
 
 # --- Chromium discovery (same resolver the wrapper uses) ---------------------
 CHROME_BIN=""
@@ -292,5 +313,5 @@ else
 fi
 
 echo "----"
-echo "doctor: PASS=$NPASS FAIL=$NFAIL SKIP=$NSKIP critical-failures=$NCRIT"
+echo "doctor: PASS=$NPASS FAIL=$NFAIL SKIP=$NSKIP WARN=$NWARN critical-failures=$NCRIT"
 [ "$NCRIT" = 0 ]
