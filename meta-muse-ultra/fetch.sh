@@ -7,7 +7,17 @@
 # On failure the extracted text is NOT printed (diagnostics go to stderr).
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-URL="${1:?usage: fetch.sh <url>}"
+# Argument contract (2026-12-03, adopted from pickle-ultra-browser
+# P-71): exactly one URL, never dash-leading (a bare '-' included).
+# Extras were silently dropped before this guard; a dash-arg would be
+# handed to curl as the URL operand and misread as a network failure.
+if [ $# -ne 1 ] || [ -z "${1:-}" ]; then
+  echo "usage: fetch.sh <url>" >&2; exit 2
+fi
+URL="$1"
+case "$URL" in
+  -*) echo "fetch.sh: url must not start with '-': $URL" >&2; exit 2 ;;
+esac
 # Proxy comes from configuration (ub-config.sh): UB_PROXY > MUSE_ULTRA_PROXY
 # (config.env) > HTTPS_PROXY env > empty = direct connection. No proxy
 # address is baked into this script.

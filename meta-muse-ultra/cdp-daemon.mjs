@@ -58,6 +58,7 @@
 //   -> {type:"stop"}               <- {type:"done", code:0} then daemon exits
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdirSync, writeFileSync, rmSync, openSync, existsSync, readdirSync, statSync, chmodSync, lstatSync, readlinkSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir, hostname } from 'node:os';
@@ -234,6 +235,20 @@ function onWsMessage(ev) {
     if (m.method === 'Page.downloadWillBegin' || m.method === 'Page.downloadProgress') {
       noteDownloadEvent(m.method, m.params || {}, m.sessionId);
     }
+    // Document response status, keyed by frameId (P-61): the LAST
+    // Document response a frame received is its current document —
+    // redirect hops share the frame and arrive in order, so last-write
+    // is the final status. UBPage.httpStatus() resolves the main
+    // frame's entry against the live frame tree. Bounded: frames are
+    // few per page, and the map dies with the session.
+    if (m.method === 'Network.responseReceived' && s.docStatus) {
+      const p = m.params || {};
+      const resp = p.response || {};
+      if (p.type === 'Document' && p.frameId && resp.status) {
+        if (s.docStatus.size > 50) s.docStatus.clear();
+        s.docStatus.set(p.frameId, { status: resp.status, url: resp.url || '', loaderId: p.loaderId || '' });
+      }
+    }
     s.events.push({ method: m.method, params: m.params });
     if (s.events.length > 10000) s.events.splice(0, s.events.length - 10000);
     if (m.method === 'Page.loadEventFired' || m.method === 'Page.frameStoppedLoading') {
@@ -285,6 +300,17 @@ async function launchChrome() {
     '--no-first-run', '--no-default-browser-check', '--disable-dev-shm-usage',
     '--no-sandbox', '--disable-setuid-sandbox', '--mute-audio',
     '--disable-blink-features=AutomationControlled',
+    // Background-throttling off (2026-12-03): the daemon drives many
+    // targets in ONE headless window, so every page but one is "hidden"
+    // and Chrome clamps its timers to >=1000ms (measured: a 15x300ms
+    // sleep chain on a hidden page took 14.7s vs 4.5s foregrounded).
+    // Sleep-polling evaluates inflated ~3x, steps crossed the client's
+    // 60s timeout, and the orphaned scripts piled onto the same page.
+    // These are the standard automation flags (puppeteer/playwright
+    // ship the same set); they change no page-visible fingerprint
+    // beyond making background pages run at full speed.
+    '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
     ...(HEADLESS ? ['--headless=new', '--hide-scrollbars', '--window-size=1280,800'] : []),
     'about:blank',
   ];
@@ -601,7 +627,21 @@ class UBPage {
     this._sigCursor = 0;    // drainEvents() cursor into browserSignals
     this._dlCursor = 0;     // drainEvents() cursor into downloadLog
   }
-  async cdp(method, params = {}) { return cdpSend(method, params, this.sessionId); }
+  async cdp(method, params = {}) {
+    // Register this session with the calling run (see runScript's
+    // orphan termination): if the run's client goes away mid-flight,
+    // the daemon terminates the run's page executions instead of
+    // leaving them driving the page as zombies. Once orphaned, every
+    // further call from that run throws, so daemon-side polling loops
+    // (repeated evaluate() calls) stop at their next call instead of
+    // piling onto the page behind the caller's back.
+    const ctx = runCtx.getStore();
+    if (ctx) {
+      if (ctx.orphaned) throw new Error('client disconnected — run orphaned, page call refused');
+      ctx.sessions.add(this.sessionId);
+    }
+    return cdpSend(method, params, this.sessionId);
+  }
   // armFetch(policy, fallback): policy({url, method, resourceType, requestId})
   // runs daemon-side per Fetch.requestPaused and must return 'continue' or
   // 'fail'. Because scripts execute in this process, the policy may be a
@@ -1015,6 +1055,22 @@ class UBPage {
     const f = (r && r.frameTree && r.frameTree.frame) || {};
     return { url: f.url || '', loaderId: f.loaderId || '', unreachableUrl: f.unreachableUrl || '' };
   }
+  // HTTP status of the page's CURRENT main-frame document (P-61), or
+  // 0 when unknown (no Document response recorded for the main frame:
+  // about:blank, a failed navigation, a data: URL). The frameId is
+  // resolved against the live frame tree at call time, so a subframe's
+  // document never stands in for the main frame's.
+  async httpStatus() {
+    const s = sessions.get(this.sessionId);
+    if (!s || !s.docStatus || s.docStatus.size === 0) return 0;
+    let mainId = '';
+    try {
+      const r = await this.cdp('Page.getFrameTree');
+      mainId = (r && r.frameTree && r.frameTree.frame && r.frameTree.frame.id) || '';
+    } catch { return 0; }
+    const rec = mainId ? s.docStatus.get(mainId) : null;
+    return rec ? rec.status : 0;
+  }
   async checkFacts(ref) {
     const r = parseRef(ref);
     return this.evaluate(buildCheckFactsScript(r));
@@ -1395,10 +1451,16 @@ class UBSpace {
       url: 'about:blank', ...(this.contextId ? { browserContextId: this.contextId } : {}),
     });
     const { sessionId } = await cdpSend('Target.attachToTarget', { targetId, flatten: true });
-    sessions.set(sessionId, { targetId, events: [], loadWaiters: [], signals: [] });
+    sessions.set(sessionId, { targetId, events: [], loadWaiters: [], signals: [], docStatus: new Map() });
     const page = new UBPage(this, targetId, sessionId, label || ('p' + (++this.pageSeq)));
     this.pages.set(page.label, page);
     try { await page.cdp('Page.enable', {}); } catch {}
+    // Network.enable feeds the document-status record (see the
+    // Network.responseReceived branch in onWsMessage): without it the
+    // daemon never learns the HTTP status of what a page loaded, and
+    // an error document (404/500 with a plausible body) read as a
+    // success (2026-12-03, adopted from pickle-ultra-browser P-61).
+    try { await page.cdp('Network.enable', {}); } catch {}
     // Pin Accept-Language on EVERY page (2026-11-27): run.sh's open/read
     // scripts apply Emulation.setUserAgentOverride with acceptLanguage
     // 'ko-KR,...' themselves, but -f scripts create pages directly and
@@ -1456,13 +1518,34 @@ async function claimTaskSpace(idOrName) {
 }
 
 // ---------------------------------------------------------------- Script runner
+// Orphan termination (2026-12-03): run.sh kills its client at the 60s
+// timeout, but until now nothing stopped the daemon-side script — it
+// kept driving its pages to completion (measured: an in-page counter
+// kept incrementing long after the client died). Sequential callers
+// (batch steps) then stacked their own scripts on top of the zombies,
+// all contending for the same renderer — the 2026-12-03 Gemini cleanup
+// lost 54 of 74 steps to F-TIMEOUT this way while the work itself
+// mostly completed daemon-side. Each run now carries a context (via
+// AsyncLocalStorage) collecting the sessions it touches through
+// UBPage.cdp(); when the client socket closes before the run finished,
+// the daemon (1) sends Runtime.terminateExecution to exactly those
+// sessions — kills a synchronously-running evaluation on the spot
+// (measured) — and (2) marks the run orphaned so UBPage.cdp() refuses
+// its further calls, stopping daemon-side polling loops at their next
+// call. Known limit (measured 2026-12-03): an in-page async function
+// parked on a timer is not interrupted by terminateExecution; it runs
+// to its own end — bounded by its iteration count, and far shorter
+// now that background timer throttling is disabled at launch.
+// Scoped to the dead run's own sessions: other spaces and other
+// clients' pages are never terminated.
+const runCtx = new AsyncLocalStorage();
 function formatArg(a) {
   if (typeof a === 'string') return a;
   if (a instanceof Error) return a.stack || a.message;
   try { return util.inspect(a, { depth: 4, maxArrayLength: 50 }); } catch { return String(a); }
 }
 
-async function runScript(code, emit) {
+async function runScript(code, emit, ctx) {
   const con = {
     log: (...a) => emit('out', a.map(formatArg).join(' ') + '\n'),
     info: (...a) => emit('out', a.map(formatArg).join(' ') + '\n'),
@@ -1470,7 +1553,7 @@ async function runScript(code, emit) {
     error: (...a) => emit('err', a.map(formatArg).join(' ') + '\n'),
   };
   const fn = new AsyncFunction('taskSpace', 'claimTaskSpace', 'console', code);
-  await fn(taskSpace, claimTaskSpace, con);
+  await runCtx.run(ctx, () => fn(taskSpace, claimTaskSpace, con));
 }
 
 // ---------------------------------------------------------------- Socket server
@@ -1490,9 +1573,22 @@ const server = createServer(sock => {
     // script is inline in the JSON (JSON-escaped) — handled here directly.
     const emit = (type, text) => { try { sock.write(JSON.stringify({ type, text }) + '\n'); } catch {} };
     const done = code => { try { sock.write(JSON.stringify({ type: 'done', code }) + '\n'); sock.end(); } catch {} };
+    // Orphan termination: if the client socket closes before this run
+    // completed (the normal case is done() -> sock.end() -> close with
+    // completed set), terminate the run's page executions so they do
+    // not keep driving their pages as zombies (see runCtx note).
+    const runState = { sessions: new Set(), completed: false, orphaned: false };
+    sock.on('close', () => {
+      if (runState.completed || msg.type !== 'run') return;
+      runState.orphaned = true; // UBPage.cdp() refuses this run's further calls
+      for (const sid of runState.sessions) {
+        cdpSend('Runtime.terminateExecution', {}, sid).catch(() => {});
+      }
+    });
     try {
       if (msg.type === 'run') {
-        await runScript(msg.script || '', emit);
+        await runScript(msg.script || '', emit, runState);
+        runState.completed = true;
         done(0);
       } else if (msg.type === 'status') {
         emit('out', JSON.stringify({
@@ -1506,6 +1602,7 @@ const server = createServer(sock => {
         shutdown();
       } else { done(1); }
     } catch (e) {
+      runState.completed = true; // the run unwound with the error — nothing left to terminate
       emit('err', 'cdp-daemon: ' + String(e && e.stack || e).slice(0, 2000) + '\n');
       done(1);
     }

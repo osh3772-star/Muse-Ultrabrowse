@@ -45,6 +45,7 @@ META=~/workspace/muse-ultra-browser-build/meta-muse-ultra
 $META/run.sh open <url>     # 이동 + 스냅샷 (구조)
 $META/run.sh read <url>     # 본문 텍스트 (full_page; 실패 시 viewport 1회 자동 폴백)
 $META/run.sh read --fp <url>  # 노카드 모드 (아래)
+# 인자 가드 (2026-12-03): 플래그는 URL 앞에만. URL 뒤 플래그·모르는 옵션은 exit 2로 거부된다 (무음 무필터 로드 방지). L1 판정 줄에는 http=<status>가 붙고 문서가 ≥400이면 F-HTTP.
 $META/run.sh -f script.js   # 임의 JS (파일로만 — 파이프 입력은 hang)
 $META/fetch.sh <url>        # L0 단독 (브라우저 없음)
 $META/run.sh warm           # 데몬 선기동 (다단계 작업 시작 시 — 콜드 스타트·소켓 경합 회피)

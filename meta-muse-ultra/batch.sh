@@ -18,7 +18,10 @@
 #   Exit code: 0 when every step succeeded, 1 otherwise (all steps still run).
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-STEPS="${1:?usage: batch.sh <steps-file>}"
+# Argument guard (2026-12-03, adopted from pickle-ultra-browser P-69):
+# exactly one steps file; extras are refused, not silently dropped.
+if [ $# -ne 1 ]; then echo "usage: batch.sh <steps-file>" >&2; exit 2; fi
+STEPS="$1"
 [ -f "$STEPS" ] || { echo "batch.sh: steps file not found: $STEPS" >&2; exit 1; }
 
 START=$(date +%s.%N)
@@ -35,10 +38,34 @@ while IFS= read -r line || [ -n "$line" ]; do
   set -- $line
   cmd="${1:-}"; shift || true
   RC=0
+  # Step grammar (2026-12-03, adopted from pickle-ultra-browser P-72):
+  # a step that does not match its command's grammar is a FAILED STEP
+  # (counted, the batch continues) — never a silent partial run. The
+  # old js step's ${1:?} expansion error killed the whole batch shell
+  # mid-file; a flag after the URL in a read step was silently dropped
+  # by run.sh, so the step "ran" under different rules than written.
   case "$cmd" in
-    read|open) "$HERE/run.sh" "$cmd" "$@" || RC=$? ;;
-    js)        "$HERE/run.sh" -f "${1:?js step needs a script file}" || RC=$? ;;
-    warm|keep|resume|stop) "$HERE/run.sh" "$cmd" || RC=$? ;;
+    read|open)
+      ok=1; nurl=0
+      for a in "$@"; do
+        case "$a" in
+          --lean|--fp) [ $nurl -eq 1 ] && ok=0 ;;
+          -*) ok=0 ;;
+          *) nurl=$((nurl+1)) ;;
+        esac
+      done
+      [ $nurl -ne 1 ] && ok=0
+      if [ $ok -eq 1 ]; then "$HERE/run.sh" "$cmd" "$@" || RC=$?
+      else echo "batch.sh: bad $cmd step (want: $cmd [--lean|--fp] <url>): $line" >&2; RC=1; fi
+      ;;
+    js)
+      if [ $# -eq 1 ]; then "$HERE/run.sh" -f "$1" || RC=$?
+      else echo "batch.sh: bad js step (want: js <script-file>): $line" >&2; RC=1; fi
+      ;;
+    warm|keep|resume|stop)
+      if [ $# -eq 0 ]; then "$HERE/run.sh" "$cmd" || RC=$?
+      else echo "batch.sh: bad $cmd step (takes no arguments): $line" >&2; RC=1; fi
+      ;;
     *) echo "batch.sh: unknown step: $cmd" >&2; RC=1 ;;
   esac
   if [ $RC -eq 0 ]; then OK=$((OK+1)); else FAIL=$((FAIL+1)); fi

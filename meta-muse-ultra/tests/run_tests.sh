@@ -31,6 +31,21 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Pre-drain (2026-12-03, adopted from pickle-ultra-browser's drain.sh):
+# cleanup() only runs on a clean EXIT. A run that died without it
+# (killed exec, backgrounded timeout — the 2026-12-01 incident) leaves
+# its fixture server holding $PORT: the next run's server then fails
+# to bind while the STALE one keeps serving old routes, which read as
+# dozens of phantom FAILs. Drain the port, and stop any stale suite
+# daemon still holding a socket in an old suite state dir, BEFORE
+# starting anything. Only /tmp/ub-tests-* dirs are touched — the
+# resident daemon's state dir is never under /tmp.
+fuser -k "$PORT/tcp" 2>/dev/null || true
+for d in /tmp/ub-tests-*/state; do
+  [ -S "$d/cdp-daemon.sock" ] || continue
+  MUSE_ULTRA_STATE_DIR="$d" timeout 10 node "$SRC/cdp-client.mjs" --stop >/dev/null 2>&1 || true
+done
+
 for f in "$SRC"/*.sh "$SRC"/*.py "$SRC"/*.mjs; do cp "$f" "$T/"; done
 printf 'MUSE_ULTRA_HEADLESS=1\nMUSE_ULTRA_PROXY=\n' > "$T/config.env"
 sed -i "s/8931/$PORT/" "$HERE/server.py" > /dev/null 2>&1 || true
@@ -112,6 +127,57 @@ case "$RW" in ''|*[!0-9]*) RW=0 ;; esac
 check "ratewin note leaves a live window" 'live' "$([ "$RW" -gt 0 ] && echo live || echo dead)"
 python3 "$T/ratewin.py" ok ratetest.example
 check "ratewin ok clears the window" '0' "$(python3 "$T/ratewin.py" check ratetest.example)"
+
+# --- argument guards (2026-12-03, P-69/P-71/P-72): unknown options,
+# extra arguments and missing values are refused with exit 2 BEFORE
+# any daemon/socket contact, so these cases need no browser. The
+# costly shape was `read <url> --fp`: silently unfiltered. ---
+(cd "$T" && ./run.sh read "http://127.0.0.1:$PORT/public" --fp >/dev/null 2>&1); RC=$?
+check "guard run.sh refuses a flag after the URL" 'rc=2' "rc=$RC"
+(cd "$T" && ./run.sh read --bogus "http://127.0.0.1:$PORT/public" >/dev/null 2>&1); RC=$?
+check "guard run.sh refuses an unknown option" 'rc=2' "rc=$RC"
+(cd "$T" && ./run.sh read >/dev/null 2>&1); RC=$?
+check "guard run.sh read without a URL exits 2" 'rc=2' "rc=$RC"
+(cd "$T" && ./run.sh read "http://127.0.0.1:$PORT/public" extra >/dev/null 2>&1); RC=$?
+check "guard run.sh refuses an extra argument" 'rc=2' "rc=$RC"
+(cd "$T" && ./run.sh -f >/dev/null 2>&1); RC=$?
+check "guard run.sh -f without a file exits 2" 'rc=2' "rc=$RC"
+(cd "$T" && ./run.sh keep extra >/dev/null 2>&1); RC=$?
+check "guard run.sh keep refuses an extra argument" 'rc=2' "rc=$RC"
+(cd "$T" && ./chain.sh read >/dev/null 2>&1); RC=$?
+check "guard chain.sh without a URL exits 2" 'rc=2' "rc=$RC"
+(cd "$T" && ./chain.sh bogus "http://127.0.0.1:$PORT/public" >/dev/null 2>&1); RC=$?
+check "guard chain.sh refuses an unknown mode" 'rc=2' "rc=$RC"
+(cd "$T" && ./chain.sh read "http://127.0.0.1:$PORT/public" extra >/dev/null 2>&1); RC=$?
+check "guard chain.sh refuses a third argument" 'rc=2' "rc=$RC"
+(cd "$T" && ./chain.sh read -x >/dev/null 2>&1); RC=$?
+check "guard chain.sh refuses a dash-leading URL" 'rc=2' "rc=$RC"
+(cd "$T" && ./fetch.sh >/dev/null 2>&1); RC=$?
+check "guard fetch.sh without a URL exits 2" 'rc=2' "rc=$RC"
+(cd "$T" && ./fetch.sh "http://127.0.0.1:$PORT/public" extra >/dev/null 2>&1); RC=$?
+check "guard fetch.sh refuses an extra argument" 'rc=2' "rc=$RC"
+(cd "$T" && ./fetch.sh - >/dev/null 2>&1); RC=$?
+check "guard fetch.sh refuses a bare-dash URL" 'rc=2' "rc=$RC"
+(cd "$T" && ./batch.sh >/dev/null 2>&1); RC=$?
+check "guard batch.sh without a steps file exits 2" 'rc=2' "rc=$RC"
+(cd "$T" && ./batch.sh a b >/dev/null 2>&1); RC=$?
+check "guard batch.sh refuses extra arguments" 'rc=2' "rc=$RC"
+# batch step grammar: every broken step fails the STEP; the batch
+# itself runs to completion and reports the count.
+cat > "$T/steps-bad.txt" <<EOF
+read
+read http://127.0.0.1:$PORT/public --fp
+js
+warm extra
+bogusstep
+EOF
+BOUT=$(cd "$T" && ./batch.sh "$T/steps-bad.txt" 2>/dev/null); BRC=$?
+check "guard batch counts every broken step as failed" 'steps=5 ok=0 fail=5' "$BOUT"
+check "guard batch with failed steps exits 1" 'rc=1' "rc=$BRC"
+
+# --- U2 (P-61): L0 already carried http=; its verdicts are unchanged ---
+check "U2 L0 404 stays F-NET with http=404" 'code=F-NET' "$(l0 gone404)"
+check "U2 L0 404 line carries the status" 'http=404' "$(l0 gone404)"
 
 # --- resend policy (2026-11-29): not-delivered vs response-lost ---
 . "$T/resend-policy.sh"
@@ -247,6 +313,16 @@ check "doctor names the import failure" 'not runnable' "$DOUT"
 check "doctor skips intake before setup" 'SKIP  intake' "$DOUT"
 DOUT=$(cd "$T" && MUSE_ULTRA_STATE_DIR="$T/doctor-state" MUSE_ULTRA_VAULT_PY="$T/no-vault.py" bash doctor.sh 2>/dev/null)
 check "doctor skips a missing vault" 'SKIP  vault-login' "$DOUT"
+# --- doctor config-syntax (2026-12-03, U6/P-85 reduced): a config.env
+# line that does not parse is silently un-applied when run.sh sources
+# the file; the doctor names the broken line as a warning. ---
+DOUT=$(cd "$T" && MUSE_ULTRA_STATE_DIR="$T/doctor-state" MUSE_ULTRA_VAULT_PY="$T/vault2/vault.py" bash doctor.sh 2>/dev/null)
+check "doctor passes a parseable config.env" 'PASS  config-syntax' "$DOUT"
+printf 'BROKEN="unterminated\n' >> "$T/config.env"
+DOUT=$(cd "$T" && MUSE_ULTRA_STATE_DIR="$T/doctor-state" MUSE_ULTRA_VAULT_PY="$T/vault2/vault.py" bash doctor.sh 2>/dev/null)
+check "doctor warns on an unparseable config.env" 'WARN  config-syntax' "$DOUT"
+check "doctor names the broken config line" 'line 3' "$DOUT"
+printf 'MUSE_ULTRA_HEADLESS=1\nMUSE_ULTRA_PROXY=\n' > "$T/config.env"
 
 # --- L1 (run.sh + daemon) ---
 if [ "${UB_TEST_SKIP_L1:-}" != "1" ]; then
@@ -255,6 +331,16 @@ if [ "${UB_TEST_SKIP_L1:-}" != "1" ]; then
   check "F-RATE throttle page is F-RATE in L1" 'code=F-RATE' "$(l1 throttle)"
   check "002 L1 login wall is F-AUTH"     'code=F-AUTH' "$(l1 login)"
   check "002 L1 public page stays ok"     'status=ok'   "$(l1 public)"
+  # --- U2 (2026-12-03, P-61): the daemon records the document's HTTP
+  # status; the verdict carries http= and >= 400 fails as F-HTTP ---
+  check "U2 L1 ok verdict carries http=200" 'http=200' "$(l1 public)"
+  L1NF=$(l1 gone404)
+  check "U2 L1 404 document is F-HTTP, not ok" 'code=F-HTTP' "$L1NF"
+  check "U2 L1 F-HTTP verdict carries http=404" 'http=404' "$L1NF"
+  L1NFO=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 90 ./run.sh open "http://127.0.0.1:$PORT/gone404" 2>/dev/null | grep '^%%CHAIN%%')
+  check "U2 L1 open of a 404 document is F-HTTP" 'code=F-HTTP' "$L1NFO"
+  L1LF=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 90 ./run.sh read --fp "http://127.0.0.1:$PORT/gone404" 2>/dev/null | grep '^%%CHAIN%%')
+  check "U2 L1 fp read of a 404 document is F-HTTP" 'code=F-HTTP' "$L1LF"
   SP=$(stat -c '%a' "$HOME/.local/share/muse-ultra-browser/cdp-daemon.sock" 2>/dev/null || echo '?')
   check "004 daemon socket is owner-only" '600' "$SP"
 

@@ -31,6 +31,10 @@
 #                          most once, verifies — never a blind toggle)
 # open/read/js print a final structured line:
 #   %%CHAIN%% lane=L1 mode=<m> status=ok|fail code=<F-*|-> elapsed_s=<n> chars=<n> via=<full|viewport|->
+# open/read lines also carry http=<status> when the daemon captured the
+# document's response status; a status >= 400 fails as F-HTTP.
+# Usage errors (unknown option, extra/missing argument) print one line
+# to stderr and exit 2 before any daemon/socket contact.
 # The launcher auto-starts its daemon on the first real call; do NOT pre-wait
 # for the socket (the old ensure_daemon loop burned ~10s waiting for a socket
 # that `muse-ultra-browser status` never creates — measured: direct cold 6.4s vs 19.9s).
@@ -64,7 +68,12 @@ UB_CHROME_FULL=$(ub_chrome_full_version "$UB_CHROME_BIN" 2>/dev/null || true)
 UB_CHROME_MAJOR="${UB_CHROME_FULL%%.*}"
 [ -n "$UB_CHROME_MAJOR" ] || UB_CHROME_MAJOR=159
 [ -n "$UB_CHROME_FULL" ] || UB_CHROME_FULL=159.0.8154.6
-MUSE_ULTRA_TIMEOUT=60
+# Client timeout per call. Env-overridable (2026-12-03): multi-action
+# scripts (several navigations + polling in one run) legitimately exceed
+# 60s; callers that know their script is long can raise it instead of
+# having the client killed mid-flight (the daemon now terminates such
+# orphaned runs — see cdp-daemon.mjs runCtx note).
+MUSE_ULTRA_TIMEOUT="${MUSE_ULTRA_TIMEOUT:-60}"
 STATE="$HERE/.chain-state"
 mkdir -p "$STATE"
 
@@ -78,17 +87,32 @@ arm_idle() {
   disown 2>/dev/null || true
 }
 
+# Argument guard (2026-12-03, adopted from pickle-ultra-browser P-69):
+# an argument a command does not take is REFUSED (one line, exit 2)
+# before any daemon/socket contact — never silently dropped. The costly
+# shape was `read <url> --fp`: the trailing flag was ignored and the
+# page loaded UNFILTERED while the caller believed it was strict.
+usage_refuse() { # message
+  echo "run.sh: $1" >&2
+  exit 2
+}
+
 case "${1:-}" in
-  keep)  touch "$STATE/keep"; echo "idle auto-stop OFF (daemon will stay up)"; exit 0 ;;
-  resume) rm -f "$STATE/keep"; arm_idle; echo "idle auto-stop ON (${IDLE_STOP_SEC:-600}s)"; exit 0 ;;
+  keep)  [ $# -gt 1 ] && usage_refuse "keep takes no arguments"
+         touch "$STATE/keep"; echo "idle auto-stop OFF (daemon will stay up)"; exit 0 ;;
+  resume) [ $# -gt 1 ] && usage_refuse "resume takes no arguments"
+         rm -f "$STATE/keep"; arm_idle; echo "idle auto-stop ON (${IDLE_STOP_SEC:-600}s)"; exit 0 ;;
   stop)  # Daemon only. The socat relay (:$UB_RELAY_PORT) is shared with other
          # instances/tools — stopping it here took their egress down too
          # (found 2026-11-26, doctor clean-install test). The relay stops
          # only via an explicit stop-relay.sh run.
+         [ $# -gt 1 ] && usage_refuse "stop takes no arguments"
          node "$HERE/cdp-client.mjs" --stop 2>/dev/null || true
          rm -f "$STATE/watchdog.pid"; exit 0 ;;
-  status) exec node "$HERE/cdp-client.mjs" --status ;;
+  status) [ $# -gt 1 ] && usage_refuse "status takes no arguments"
+         exec node "$HERE/cdp-client.mjs" --status ;;
   warm)
+    [ $# -gt 1 ] && usage_refuse "warm takes no arguments"
     # Pre-start the daemon so the next real call skips the cold start.
     # Self-contained retry: the first client call can hit ECONNREFUSED on the
     # daemon socket while the daemon is still coming up (error text is on
@@ -117,7 +141,7 @@ esac
 START=$(date +%s.%N)
 elapsed() { awk -v s="$START" -v e="$(date +%s.%N)" 'BEGIN{printf "%.1f", e-s}'; }
 result_line() { # mode status code chars via
-  echo "%%CHAIN%% lane=L1 mode=$1 status=$2 code=$3 elapsed_s=$(elapsed) chars=$4 via=$5$RESEND_EXTRA$LANDED_EXTRA"
+  echo "%%CHAIN%% lane=L1 mode=$1 status=$2 code=$3 elapsed_s=$(elapsed) chars=$4 via=$5$RESEND_EXTRA$LANDED_EXTRA$HTTP_EXTRA"
 }
 detect_code() { # file chars -> prints F-IP|F-BOT|F-DETECT|- based on block markers
   # Corroboration (2026-11-27 audit fix, MUSE-001): a keyword alone does not
@@ -152,6 +176,7 @@ detect_code() { # file chars -> prints F-IP|F-BOT|F-DETECT|- based on block mark
 . "$HERE/resend-policy.sh"
 RESEND_EXTRA=""
 LANDED_EXTRA=""
+HTTP_EXTRA=""
 run_client() { # script-file [class] -> runs the muse-ultra-browser client,
   # retrying exactly once when resend-policy.sh says the retry cannot
   # double the work. The historical case is the daemon socket race
@@ -184,14 +209,32 @@ run_client() { # script-file [class] -> runs the muse-ultra-browser client,
 if [ "${1:-}" = "open" ] || [ "${1:-}" = "read" ]; then
   MODE=$1; shift
   LEAN=0; FP=0
-  while [ "${1:-}" = "--lean" ] || [ "${1:-}" = "--fp" ]; do
-    [ "$1" = "--lean" ] && LEAN=1
-    [ "$1" = "--fp" ] && { FP=1; LEAN=1; }
-    shift
+  # Argument guard (P-69, 2026-12-03): --lean/--fp are the only options
+  # and they belong BEFORE the URL. An unknown dash-arg is refused here
+  # (it used to become the URL), and anything after the URL is refused
+  # too (a trailing --fp used to be silently dropped, so the page loaded
+  # unfiltered under a strict-mode assumption). `--` ends the options:
+  # the next argument is the URL even if it starts with a dash.
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --lean) LEAN=1; shift ;;
+      --fp) FP=1; LEAN=1; shift ;;
+      --) shift; break ;;
+      -*) usage_refuse "$MODE: unknown option $1 (options: --lean --fp, before the URL)" ;;
+      *) break ;;
+    esac
   done
   [ "${UB_LEAN:-}" = "1" ] && LEAN=1
   [ "${UB_FP:-}" = "1" ] && { FP=1; LEAN=1; }
-  URL=${1:?usage: run.sh open|read [--lean] [--fp] <url>}
+  URL="${1:-}"
+  [ -n "$URL" ] || usage_refuse "usage: run.sh open|read [--lean] [--fp] <url>"
+  shift
+  if [ $# -gt 0 ]; then
+    case "$1" in
+      -*) usage_refuse "$MODE: unknown option $1 (options go before the URL)" ;;
+      *) usage_refuse "$MODE: unexpected extra argument: $1" ;;
+    esac
+  fi
   [ "$LEAN" = "1" ] && echo "run.sh: lean mode (Image/Font/Media requests blocked via CDP Fetch)" >&2
   arm_idle
   URLJSON=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$URL")
@@ -388,6 +431,7 @@ try {
   }); } catch (e) { /* wrapper flags + profile prefs still guarantee defaults */ }
 $NAVBLOCK
 $SETTLEBLOCK
+  try { const __hs = await p.httpStatus(); if (__hs) console.log('UBHTTPSTATUS ' + __hs); } catch (e) {}
   try { const __auth = await p.evaluate(() => { const pw = !!document.querySelector('input[type="password"]'); if (!pw) return ''; const lp = /(log[-_]?in|sign[-_]?in)/i.test(location.pathname); const bl = document.body ? (document.body.innerText || '').length : 0; return (lp || bl < 2000) ? 'UBAUTHSENTINEL' : ''; }); if (__auth) console.log(__auth); } catch (e) {}
   $logline
 } finally {
@@ -419,6 +463,19 @@ EOF
     RC=0; run_attempt 'await p.snapshot()' trim || RC=$?
     [ "$LEAN" = "1" ] && VIA=lean
     CHARS=0; [ $RC -eq 0 ] && CHARS=$(wc -m < "$OUT")
+  fi
+
+  # HTTP status of the landed document (2026-12-03, adopted from
+  # pickle-ultra-browser P-61): the daemon records the main frame's
+  # Document response per page; the generated script reports it as a
+  # UBHTTPSTATUS marker. Lookups are fail-safe (|| true) — see the
+  # landed-host note below for the silent death a bare grep caused here.
+  HTTPSTATUS=$(grep -m1 '^UBHTTPSTATUS ' "$RAW" 2>/dev/null | sed 's/^UBHTTPSTATUS //' || true)
+  case "$HTTPSTATUS" in ''|*[!0-9]*) HTTPSTATUS="" ;; esac
+  [ -n "$HTTPSTATUS" ] && HTTP_EXTRA=" http=$HTTPSTATUS"
+  if grep -q '^UBHTTPSTATUS ' "$OUT" 2>/dev/null; then
+    sed -i '/^UBHTTPSTATUS /d' "$OUT"
+    CHARS=$(wc -m < "$OUT")
   fi
 
   # Agent-first output contract: success -> body + result line, exit 0.
@@ -466,6 +523,16 @@ EOF
     [ "${UB_DEBUG:-}" = "1" ] && cat "$OUT" >&2
     result_line "$MODE" fail F-AUTH "$CHARS" "$VIA"; exit 1
   fi
+  # F-HTTP (2026-12-03, P-61): the server answered the document itself
+  # with an error status — the body is an error page however plausible
+  # it reads, so this outranks the content detectors below. It runs
+  # after F-AUTH on purpose: a password-wall DOM signal is more
+  # specific than a status (a login page can ride a 401), and chain's
+  # vault routing keys on F-AUTH.
+  if [ -n "$HTTPSTATUS" ] && [ "$HTTPSTATUS" -ge 400 ]; then
+    [ "${UB_DEBUG:-}" = "1" ] && cat "$OUT" >&2
+    result_line "$MODE" fail F-HTTP "$CHARS" "$VIA"; exit 1
+  fi
   CODE=$(detect_code "$OUT" "$CHARS")
   if [ "$CODE" != "-" ]; then
     [ "${UB_DEBUG:-}" = "1" ] && cat "$OUT" >&2
@@ -488,11 +555,19 @@ fi
 
 arm_idle
 if [ "${1:-}" = "-f" ]; then
+  # Argument guard (P-69/P-82): -f takes exactly one script file. A
+  # missing value used to die as a bare "unbound variable" shell error;
+  # extra arguments were silently dropped.
+  { [ -n "${2:-}" ] && [ $# -eq 2 ]; } || usage_refuse "usage: run.sh -f <script.js>"
   RC=0; run_client "$2" || RC=$?
   result_line js "$([ $RC -eq 0 ] && echo ok || echo fail)" "$([ $RC -eq 124 ] && echo F-TIMEOUT || echo -)" 0 -
   [ $RC -eq 0 ] && exit 0 || exit 1
 fi
 if [ -n "${1:-}" ]; then
+  # Argument guard (P-69): the bare-JS form takes exactly one argument;
+  # extras used to be silently dropped (a mistyped subcommand plus its
+  # arguments read as "the JS ran").
+  [ $# -eq 1 ] || usage_refuse "unexpected extra argument: $2 (run.sh takes one JS string, or -f <file>)"
   # file redirect input (piped stdin makes the muse-ultra-browser client hang)
   TMPJS=$(mktemp /tmp/meta-muse-ultra-XXXXXX.js)
   printf '%s\n' "$1" > "$TMPJS"

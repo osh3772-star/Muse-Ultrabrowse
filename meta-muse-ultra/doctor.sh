@@ -127,6 +127,21 @@ if [ -f "$HERE/config.env" ]; then
   else bad "config" "config.env problems:$PROBLEMS"; fi
 else skip "config" "config.env absent — ub-config.sh resolves from environment/defaults"; fi
 
+# --- config.env syntax (2026-12-03, adopted from pickle-ultra-browser
+# P-85, reduced to one check): run.sh SOURCES config.env, so a line
+# with a syntax error silently un-applies itself and every line after
+# it — the config looks present while half of it never took effect.
+# bash -n names the first broken line; that is the whole check.
+if [ -f "$HERE/config.env" ]; then
+  SYNERR="$(bash -n "$HERE/config.env" 2>&1 | head -1)"
+  if [ -z "$SYNERR" ]; then
+    ok "config-syntax" "config.env parses clean (bash -n) — every line is applied when sourced"
+  else
+    SYNLINE="$(printf '%s' "$SYNERR" | sed -n 's/.*: line \([0-9][0-9]*\):.*/\1/p')"
+    warn "config-syntax" "config.env line ${SYNLINE:-?} does not parse — that line and everything after it are silently NOT applied: $SYNERR"
+  fi
+else skip "config-syntax" "config.env absent — nothing to parse"; fi
+
 # --- directories ---------------------------------------------------------------
 # label dir critical probe(1=write a probe file; 0=writability flag only —
 # a pre-existing browser profile is never written into)

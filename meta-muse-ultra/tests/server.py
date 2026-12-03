@@ -57,6 +57,9 @@ PAGES = {
  "/login": (200, '<html><head><title>Sign in</title></head><body><h1>Sign in</h1><form action="/login" method="post"><input type="text" name="id"><input type = "password" name="pw"><button>Log in</button></form><p>Please sign in to continue to your account dashboard. Members can view orders, invoices, saved addresses, payment methods and subscription settings after authentication. New here? Create an account instead.</p></body></html>'),
  "/public": (200, f'<html><head><title>Docs</title></head><body><nav><a href="/login">Login</a></nav><p>{PUB}</p></body></html>'),
  "/401": (401, "<html><body><h1>Authentication required</h1></body></html>"),
+ "/gone404": (404, "<html><head><title>Not found</title></head><body><h1>The document is gone</h1><p>" +
+   ("The page you requested has been moved or removed from this catalogue. "
+    "Browse the release notes, guides and API references from the main index instead. " * 8) + "</p></body></html>"),
  "/403": (403, "<html><body><h1>Forbidden</h1></body></html>"),
  "/throttle": (200, "<html><head><title>Too many requests</title></head><body><p>Too many requests. Please slow down and try again shortly.</p></body></html>"),
  "/dialog": (200, "<html><head><title>Dialog</title></head><body><button id=\"ask\" onclick=\"var r = confirm('Proceed?'); document.getElementById('marker').textContent = 'answer-' + r;\">Ask me</button><div id=\"marker\">pending</div></body></html>"),

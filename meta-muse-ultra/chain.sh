@@ -10,8 +10,23 @@
 # Per-domain route cache hints skip lanes that recently failed for that domain.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-MODE="${1:?usage: chain.sh read|open <url>}"
-URL="${2:?usage: chain.sh read|open <url>}"
+# Argument contract (2026-12-03, adopted from pickle-ultra-browser
+# P-71): exactly <mode> <url>, mode read|open, URL never dash-leading.
+# Anything else is refused with one line + exit 2 BEFORE the first
+# lane — an unknown mode used to fall through to the read path, a
+# third argument was silently dropped, and a dash-arg became the URL.
+# Callers that need options (--lean/--fp) call run.sh directly.
+if [ $# -ne 2 ] || [ -z "${1:-}" ] || [ -z "${2:-}" ]; then
+  echo "usage: chain.sh read|open <url>" >&2; exit 2
+fi
+MODE="$1"; URL="$2"
+case "$MODE" in
+  read|open) ;;
+  *) echo "chain.sh: unknown mode: $MODE (read|open only; options belong to run.sh)" >&2; exit 2 ;;
+esac
+case "$URL" in
+  -*) echo "chain.sh: url must not start with '-': $URL" >&2; exit 2 ;;
+esac
 DOMAIN=$(python3 -c 'import sys; from urllib.parse import urlparse; print((urlparse(sys.argv[1]).hostname or "").lower())' "$URL")
 # Vault-aware routing (2026-11-28, adopted from pickle-ultra-browser): if
 # agent-vault holds a credential for this host, a login wall (F-AUTH) is
