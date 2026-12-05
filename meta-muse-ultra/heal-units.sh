@@ -10,8 +10,7 @@
 # unit file that is missing or differs from the canonical content,
 # reloads systemd when anything changed, and makes sure every service
 # is enabled+active. Units: the keeper (which warms every instance in
-# the instances.sh registry), the H255 SOCKS tunnel (Ultra's egress
-# since 2026-12-05), plus one API unit per instance
+# the instances.sh registry) plus one API unit per instance
 # (muse-ultra-api.service = main, muse-ultra-api-w1.service, ...),
 # each starting its instance through `instances.sh api <name>` so the
 # env bundle has a single source of truth. Idempotent; safe anytime.
@@ -56,23 +55,7 @@ RestartSec=5
 WantedBy=multi-user.target
 EOF
 
-write_unit tunnel muse-ultra-tunnel.service <<EOF
-[Unit]
-Description=Muse Ultra H255 SOCKS tunnel (Ultra egress via home IP)
-After=network.target
-
-[Service]
-Type=simple
-Environment=HOME=/home/hatch
-ExecStart=/usr/bin/ssh -N -D 1080 -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ConnectTimeout=30 -o ProxyCommand="python3 /home/hatch/.ssh/proxycmd_ts.py %%h %%p" -i /home/hatch/.ssh/id_muse_pc -o UserKnownHostsFile=/home/hatch/.ssh/known_hosts_pc -o StrictHostKeyChecking=yes eric5@100.82.121.55
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-UNITS="muse-ultra-keeper.service muse-ultra-tunnel.service"
+UNITS="muse-ultra-keeper.service"
 for inst in main $UB_INSTANCES; do
   if [ "$inst" = main ]; then unit=muse-ultra-api.service; else unit="muse-ultra-api-$inst.service"; fi
   UNITS="$UNITS $unit"

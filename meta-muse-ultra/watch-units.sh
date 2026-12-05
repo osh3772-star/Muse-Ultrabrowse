@@ -11,7 +11,7 @@
 # reported (user 2026-12-02: failures only). The worker wakes solely
 # for a FAILED heal, to report the failure. A dry run never heals;
 # it only reports the decision it would take.
-UNITS="muse-ultra-keeper.service muse-ultra-tunnel.service muse-ultra-api.service muse-ultra-api-w1.service muse-ultra-api-w2.service"
+UNITS="muse-ultra-keeper.service muse-ultra-api.service muse-ultra-api-w1.service muse-ultra-api-w2.service"
 HEAL=/home/hatch/workspace/muse-ultra-browser-build/meta-muse-ultra/heal-units.sh
 
 missing=""
