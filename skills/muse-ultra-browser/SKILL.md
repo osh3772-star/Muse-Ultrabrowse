@@ -249,6 +249,10 @@ $META/vault-login.mjs <로그인 URL> <볼트 항목> --site <호스트> [--user
   미설정이면 직접 연결, CA 미설정이면 NSS 단계 생략). 다른 인스턴스에서는
   `config.env.example`의 선택 변수만 채우면 된다.
   `--ignore-certificate-errors` 금지 (인증서 검증 ON이 기본). `/opt/meta-chromium/chrome` 사용 금지.
+- 출구 (2026-12-05~): config.env `MUSE_ULTRA_PROXY=socks5://127.0.0.1:1080` — H255 SSH
+  SOCKS 터널(systemd `muse-ultra-tunnel.service`, heal/watch 감시 대상)로 크롬·L0가
+  집 IP로 나간다. 터널이 죽으면 전부 막히니 작업 전 유닛 active부터 확인할 것.
+  네이버쇼핑은 이 출구에서도 패턴 트리거로 418 제한이 걸릴 수 있다.
 - H255에 세션이 있는 사이트(부동산뱅크·직방)는 이 도구가 아니라 H255 agent-browser로.
 - 런처 본체(`~/.local/bin/muse-ultra-browser`)는 2026-11-24 이름 전면 변경으로 파일명·내부 표기만 Muse Ultra Browser로 바뀐 것 — 기능·동작은 변경 전과 동일하다. 임의로 다른 빌드로 교체하지 않는다. **단 2026-11-26 사용자 전권 지시로 호출 경로의 하네스는 교체됐다**: run.sh는 이제 런처 대신 자체 raw-CDP 데몬(`cdp-daemon.mjs`/`cdp-client.mjs`)을 쓴다 (런처 바이너리 자체는 무변경, 롤백은 `backup-harness-2026-11-26/` 복원). 상세: `~/workspace/ultra-harness-2026-11-26.md`.
 

@@ -249,6 +249,20 @@ systemctl enable --now muse-ultra-api.service
 보고하지 않으며, 실패했을 때만 에이전트를 깨워 보고한다. 수동 복구도 같은 스크립트 한 번이면 된다: `bash heal-units.sh` →
 `HEALED`면 복구됨, `OK`면 이미 정상.
 
+## 출구 — H255 SOCKS 터널 (2026-12-05)
+
+울트라의 출구는 사용자 PC(H255)를 거치는 SSH SOCKS5 터널이다: systemd
+`muse-ultra-tunnel.service`가 상시 `ssh -N -D 1080`을 유지하고 (프록시
+3130 CONNECT 경유, 전용 키 — heal/watch 감시 대상에 포함), config.env의
+`MUSE_ULTRA_PROXY=socks5://127.0.0.1:1080`을 ub-config가 해석해 크롬
+(--proxy-server)과 L0 fetch가 함께 이 터널로 나간다. 실측 출구 IP는
+집 IP(한국)로 확인됐다. 주의: 터널이 죽으면 크롬·L0 모두 막힌다 (감시
+훅이 유닛 단위로 복구). 네이버쇼핑 검색은 이 출구에서도 418 제한이
+걸린다 — IP가 아니라 요청 패턴이 트리거라는 종전 실측과 일치한다.
+되돌리려면 config.env의 MUSE_ULTRA_PROXY를
+`http://hatch-egress-proxy:3128`로 되돌리고 UB_PROXY_CA 줄을 지운 뒤
+데몬을 재시작한다.
+
 ## 병렬 인스턴스 (instances.sh)
 
 인스턴스 = 데몬 + 크롬 + 영속 프로필 묶음이고, 구분은 전부 환경변수
