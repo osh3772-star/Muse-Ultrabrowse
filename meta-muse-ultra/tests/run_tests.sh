@@ -21,11 +21,15 @@ T=$(mktemp -d /tmp/ub-tests-XXXXXX)
 # keep-warm daemon on the real state dir is never stopped, revived or
 # talked to by the tests — and the suite never kills the live daemon.
 export MUSE_ULTRA_STATE_DIR="$T/state"
+# doctor's proxy round-trip probe would reach the internet; the suite
+# turns it on only against its own local fake proxy.
+export UB_DOCTOR_PROBE=0
 PORT=8937
 PASS=0; FAIL=0
 cleanup() {
   "$T/run.sh" stop >/dev/null 2>&1 || true
   fuser -k "$PORT/tcp" 2>/dev/null || true
+  fuser -k "18981/tcp" 2>/dev/null || true
   pkill -f "^bash $T/idle-stop.sh" 2>/dev/null || true
   pkill -f "^bash $T/stubtree/idle-stop.sh" 2>/dev/null || true
   rm -rf "$T"
@@ -419,6 +423,61 @@ kill "$(cat "$T/api2.pid")" 2>/dev/null || true
 fuser -k "$APIPORT2/tcp" 2>/dev/null || true
 (cd "$T" && MUSE_ULTRA_STATE_DIR="$AS" ./run.sh stop >/dev/null 2>&1)
 
+# --- proxy scheme for curl (2026-12): socks5:// resolved names locally ---
+pxmap() { (cd "$T" && env -u HTTPS_PROXY -u https_proxy UB_PROXY="$1" bash -c '. ./ub-config.sh; echo "curl=$UB_PROXY_FOR_CURL chrome=$UB_PROXY_FOR_CHROME"'); }
+check "socks5 proxy goes to curl as socks5h" 'curl=socks5h://127.0.0.1:1080 ' "$(pxmap socks5://127.0.0.1:1080)"
+check "socks5 proxy stays socks5 for Chrome" 'chrome=socks5://127.0.0.1:1080' "$(pxmap socks5://127.0.0.1:1080)"
+check "socks5h proxy is socks5 for Chrome" 'curl=socks5h://127.0.0.1:1080 chrome=socks5://127.0.0.1:1080' "$(pxmap socks5h://127.0.0.1:1080)"
+check "socks4 proxy goes to curl as socks4a" 'curl=socks4a://10.0.0.2:1080 ' "$(pxmap socks4://10.0.0.2:1080)"
+check "http proxy is unchanged for curl" 'curl=http://10.0.0.3:3128 chrome=http://10.0.0.3:3128' "$(pxmap http://10.0.0.3:3128)"
+SOCKSPORT=18981
+fuser -k "$SOCKSPORT/tcp" 2>/dev/null || true
+: > "$T/socks.log"
+(cd "$T" && nohup python3 -I "$HERE/socks5.py" "$SOCKSPORT" "$T/socks.log" > "$T/socks.out" 2>&1 & echo $! > "$T/socks.pid")
+for i in $(seq 1 20); do (exec 3<>"/dev/tcp/127.0.0.1/$SOCKSPORT") 2>/dev/null && break; sleep 0.25; done
+# A .invalid name resolves only inside the fake proxy: the same shape as a
+# host whose own resolver answers fake addresses.
+SOUT=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy -u NO_PROXY -u no_proxy UB_PROXY="socks5://127.0.0.1:$SOCKSPORT" L0_TIMEOUT=8 ./fetch.sh "http://ub-socks-test.invalid:$PORT/public" 2>/dev/null | grep '^%%CHAIN%%')
+check "L0 through a socks5:// proxy reads the page" 'status=ok' "$SOUT"
+check "L0 sends the host name to the socks5 proxy" "domain ub-socks-test.invalid $PORT" "$(cat "$T/socks.log")"
+doctor_proxy() { (cd "$T" && env -u HTTPS_PROXY -u https_proxy -u NO_PROXY -u no_proxy MUSE_ULTRA_STATE_DIR="$T/doctor-state" UB_PROXY="$1" UB_DOCTOR_PROBE=1 UB_DOCTOR_PROBE_URL="http://ub-socks-test.invalid:$PORT/public" UB_DOCTOR_PROBE_TIMEOUT=3 bash doctor.sh 2>/dev/null | awk '$2 == "proxy"'); }
+check "doctor passes a working socks5 proxy" 'PASS  proxy        working:' "$(doctor_proxy "socks5://127.0.0.1:$SOCKSPORT")"
+check "doctor fails an open port that is no proxy" 'FAIL  proxy        port open but a request through it failed' "$(doctor_proxy "socks5://127.0.0.1:$PORT")"
+check "doctor fails a proxy spoken in the wrong scheme" 'FAIL  proxy' "$(doctor_proxy "http://127.0.0.1:$SOCKSPORT")"
+kill "$(cat "$T/socks.pid")" 2>/dev/null || true
+fuser -k "$SOCKSPORT/tcp" 2>/dev/null || true
+
+# --- generated read/open script against a mock page (2026-12) ---
+# tests/mock-client.mjs stands in for the daemon: no browser needed, so the
+# navigation-error and settle logic is covered on every machine.
+MK="$T/mocktree"; mkdir -p "$MK"; cp "$T"/*.sh "$T"/*.py "$T"/*.mjs "$T/config.env" "$MK/"
+cp "$HERE/mock-client.mjs" "$MK/cdp-client.mjs"
+mk() { (cd "$MK" && env -u HTTPS_PROXY -u https_proxy MUSE_ULTRA_STATE_DIR="$T/mock-state" timeout 60 "$@" 2>/dev/null); }
+MOUT=$(MOCK_NAV=neterr mk ./run.sh read "http://127.0.0.1:$PORT/public"); MRC=$?
+check "failed navigation is F-NET, not ok" 'status=fail code=F-NET' "$(printf '%s' "$MOUT" | grep '^%%CHAIN%%')"
+check "failed navigation names the error" 'nav_error=net::ERR_CONNECTION_REFUSED' "$MOUT"
+check "failed navigation exits 1" 'rc=1' "rc=$MRC"
+check "failed navigation prints no error-page body" 'nobody' "$(printf '%s' "$MOUT" | grep -q 'refused to connect' && echo body || echo nobody)"
+check "failed navigation is not a landed_elsewhere" 'clean' "$(printf '%s' "$MOUT" | grep -q 'landed_elsewhere' && echo landed || echo clean)"
+check "failed navigation in open is F-NET" 'code=F-NET' "$(MOCK_NAV=neterr mk ./run.sh open "http://127.0.0.1:$PORT/public" | grep '^%%CHAIN%%')"
+check "failed navigation in lean read is F-NET" 'code=F-NET' "$(MOCK_NAV=neterr mk ./run.sh read --lean "http://127.0.0.1:$PORT/public" | grep '^%%CHAIN%%')"
+check "failed navigation in fp read is F-NET" 'code=F-NET' "$(MOCK_NAV=neterr mk ./run.sh read --fp "http://127.0.0.1:$PORT/public" | grep '^%%CHAIN%%')"
+check "landing on chrome-error is F-NET" 'code=F-NET elapsed_s' "$(MOCK_NAV=chromeerr mk ./run.sh read "http://127.0.0.1:$PORT/public" | grep '^%%CHAIN%%')"
+check "mock page that loads stays ok" 'status=ok' "$(mk ./run.sh read "http://127.0.0.1:$PORT/public" | grep '^%%CHAIN%%')"
+for MS in 900 1500 3000; do
+  check "read waits for a body rendered at ${MS}ms" 'status=ok' "$(MOCK_RENDER_MS=$MS mk ./run.sh read "http://127.0.0.1:$PORT/public" | grep '^%%CHAIN%%')"
+done
+check "open snapshots a body rendered at 900ms" 'Late rendered' "$(MOCK_RENDER_MS=900 mk ./run.sh open "http://127.0.0.1:$PORT/public")"
+check "lean read waits for a body rendered at 1500ms" 'status=ok' "$(MOCK_RENDER_MS=1500 mk ./run.sh read --lean "http://127.0.0.1:$PORT/public" | grep '^%%CHAIN%%')"
+S0=$(date +%s)
+check "a body that never renders is still F-EMPTY" 'code=F-EMPTY' "$(MOCK_RENDER_MS=999999 UB_SETTLE_MS=1500 mk ./run.sh read "http://127.0.0.1:$PORT/public" | grep '^%%CHAIN%%')"
+check "the settle wait keeps its ceiling" 'capped' "$([ $(( $(date +%s) - S0 )) -le 10 ] && echo capped || echo slow)"
+check "a non-numeric UB_SETTLE_MS falls back safely" 'status=ok' "$(UB_SETTLE_MS='1);process.exit(7);(' mk ./run.sh read "http://127.0.0.1:$PORT/public" | grep '^%%CHAIN%%')"
+CMOUT=$(MOCK_NAV=neterr mk ./chain.sh read "http://127.0.0.1:$((PORT + 50))/nothing-listens"); CMRC=$?
+check "chain does not report a failed navigation as ok" 'final lane=L1 status=fail code=F-NET' "$CMOUT"
+check "chain final line carries nav_error" 'nav_error=net::ERR_CONNECTION_REFUSED' "$CMOUT"
+check "chain failed navigation exit code is not 0" 'rc=3' "rc=$CMRC"
+
 # --- L1 (run.sh + daemon) ---
 if [ "${UB_TEST_SKIP_L1:-}" != "1" ]; then
   check "001 L1 long doc stays ok"        'status=ok'   "$(l1 longdoc)"
@@ -436,7 +495,19 @@ if [ "${UB_TEST_SKIP_L1:-}" != "1" ]; then
   check "U2 L1 open of a 404 document is F-HTTP" 'code=F-HTTP' "$L1NFO"
   L1LF=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 90 ./run.sh read --fp "http://127.0.0.1:$PORT/gone404" 2>/dev/null | grep '^%%CHAIN%%')
   check "U2 L1 fp read of a 404 document is F-HTTP" 'code=F-HTTP' "$L1LF"
-  SP=$(stat -c '%a' "$HOME/.local/share/muse-ultra-browser/cdp-daemon.sock" 2>/dev/null || echo '?')
+  # --- navigation errors and late rendering in a real browser (2026-12) ---
+  NOPORT=$((PORT + 50))
+  L1NE=$(l1x "http://127.0.0.1:$NOPORT/nothing-listens")
+  check "L1 refused connection is F-NET, not ok" 'status=fail code=F-NET' "$L1NE"
+  check "L1 refused connection names the error" 'nav_error=net::ERR_CONNECTION_REFUSED' "$L1NE"
+  check "L1 open of a refused connection is F-NET" 'code=F-NET' "$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 90 ./run.sh open "http://127.0.0.1:$NOPORT/x" 2>/dev/null | grep '^%%CHAIN%%')"
+  check "L1 fp read of a refused connection is F-NET" 'code=F-NET' "$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 90 ./run.sh read --fp "http://127.0.0.1:$NOPORT/x" 2>/dev/null | grep '^%%CHAIN%%')"
+  check "L1 unsafe port is F-NET" 'code=F-NET' "$(l1x "http://127.0.0.1:9/x")"
+  for MS in 900 1500 3000; do
+    check "L1 read waits for a body rendered at ${MS}ms" 'status=ok' "$(l1 late$MS)"
+  done
+  check "L1 open snapshots a body rendered at 900ms" 'public documentation' "$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 90 ./run.sh open "http://127.0.0.1:$PORT/late900" 2>/dev/null)"
+  SP=$(stat -c '%a' "$MUSE_ULTRA_STATE_DIR/cdp-daemon.sock" 2>/dev/null || echo '?')
   check "004 daemon socket is owner-only" '600' "$SP"
 
   # --- chain.sh vault-aware routing (2026-11-28) ---
@@ -488,7 +559,7 @@ EOF
   VOUT=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy MUSE_ULTRA_VAULT_PY="$T/vault/vault.py" timeout 120 node vault-login.mjs "http://127.0.0.1:$PORT/vaultcaptcha" localtest --site 127.0.0.1 2>/dev/null)
   check "vault-login CAPTCHA handoff names next action" '"next_action":"captcha-answer"' "$VOUT"
   check "vault-login CAPTCHA handoff is not completed" '"handoff_completed":false' "$VOUT"
-  check "chain F-DETECT carries handoff_completed=false" 'next_action=none handoff_completed=false' "$(cat "$T/chain.sh")"
+  check "chain F-DETECT carries handoff_completed=false" 'next_action=${NEXT_ACTION:-none}${FINAL_EXTRA:-} handoff_completed=false' "$(cat "$T/chain.sh")"
   if [ -f "$ANS" ]; then AEX=present; else AEX=gone; fi
   check "vault-login consumes the answer file" 'gone' "$AEX"
   SM=$(stat -c '%a' "$STATE" 2>/dev/null || echo '?')

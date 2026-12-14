@@ -10,7 +10,15 @@ PUB = ("Welcome to our public documentation portal. Read guides, release notes a
 
 LOGIN_FORM = ('<form id="lf"><input type="text" id="uid"><input type="password" id="upw">'
               '<button type="submit">로그인</button></form>')
+# Late-rendering pages (2026-12): the body stays empty until a timer fills
+# it, like an SPA that hydrates after its load event.
+LATE = ("<html><head><title>Late</title></head><body><div id='app'></div><script>"
+        "setTimeout(function(){document.getElementById('app').textContent=%r;}, %d);"
+        "</script></body></html>")
 PAGES = {
+ "/late900": (200, LATE % (PUB, 900)),
+ "/late1500": (200, LATE % (PUB, 1500)),
+ "/late3000": (200, LATE % (PUB, 3000)),
  "/vaultok": (200, "<html><head><title>OK</title></head><body><h1>Welcome tester</h1><p>You are logged in.</p></body></html>"),
  "/vaultlogin": (200, "<html><head><title>Sign in</title></head><body><h1>Sign in</h1>" + LOGIN_FORM +
    "<script>document.getElementById('lf').addEventListener('submit',function(e){e.preventDefault();"
