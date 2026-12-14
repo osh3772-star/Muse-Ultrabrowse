@@ -65,12 +65,24 @@ fi
 FULL=$(ub_chrome_full_version "$REAL_CHROME" || true)
 MAJOR="${FULL%%.*}"
 UA="${UB_UA:-Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${MAJOR:-159}.0.0.0 Safari/537.36}"
+#  - Google 접속 차단 (2026-12 2차): 시작하자마자 나가던 요청 세 가지를
+#    기능 단위로 끈다. net log로 확인한 출처:
+#      clients2.google.com/time   네트워크 시각 조회 (NetworkTimeServiceQuerying)
+#      www.google.com/async/folae AI 모드 자격 확인 (AimEnabled 외 2개)
+#      www.google.com/ 사전 연결   기본 검색엔진 preconnect (PreconnectToSearch)
+#    호출자가 --disable-features를 넘기면 합쳐서 하나로 보낸다 (Chrome은
+#    같은 스위치가 여러 번이면 마지막 값만 쓴다).
+UB_DISABLE_FEATURES="NetworkTimeServiceQuerying,AimEnabled,AimServerRequestOnStartupEnabled,AimServerEligibilityEnabled,PreconnectToSearch"
 ARGS=()
 for a in "$@"; do
   [ "$a" = "--disable-gpu" ] && continue
+  case "$a" in
+    --disable-features=*) UB_DISABLE_FEATURES="$UB_DISABLE_FEATURES,${a#--disable-features=}"; continue ;;
+  esac
   ARGS+=("$a")
 done
 exec "$REAL_CHROME" "${PROXY_ARGS[@]}" \
+  "--disable-features=$UB_DISABLE_FEATURES" \
   --use-angle=swiftshader \
   "--user-agent=$UA" \
   --lang=ko-KR \

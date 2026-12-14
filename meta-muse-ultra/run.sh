@@ -149,6 +149,18 @@ elapsed() { awk -v s="$START" -v e="$(date +%s.%N)" 'BEGIN{printf "%.1f", e-s}';
 result_line() { # mode status code chars via
   echo "%%CHAIN%% lane=L1 mode=$1 status=$2 code=$3 elapsed_s=$(elapsed) chars=$4 via=$5$RESEND_EXTRA$LANDED_EXTRA$HTTP_EXTRA${SETUP_EXTRA:-}${NAV_EXTRA:-}"
 }
+# Document type marker from the generated read/open script (UBCTYPE).
+# Returns 0 when the document is not a page the read lane can extract
+# (PDF, image, archive ...); the same text types L0 reads stay pages.
+ub_ctype() { grep -m1 '^UBCTYPE ' "$1" 2>/dev/null | sed 's/^UBCTYPE //' | tr -cd 'a-z0-9.+/-' || true; }
+ub_not_page() {
+  local ct; ct=$(ub_ctype "$1")
+  [ -n "$ct" ] || return 1
+  case "$ct" in
+    text/*|application/xhtml+xml|application/json|application/xml|application/javascript|application/x-javascript|application/ecmascript|application/*+json|application/*+xml) return 1 ;;
+  esac
+  return 0
+}
 detect_code() { # file chars -> prints F-IP|F-BOT|F-DETECT|- based on block markers
   # Corroboration (2026-11-27 audit fix, MUSE-001): a keyword alone does not
   # convict a long document — technical articles about blocking legitimately
@@ -323,8 +335,13 @@ LEANEOF
   // the settle-poll counters directly.
   let fpLastPausedAt = Date.now();
   let fpPausedTotal = 0;
+  // A Document the policy fails is where a redirect tried to take the
+  // page (2026-12 round 2): the navigation then ends in
+  // ERR_BLOCKED_BY_CLIENT, which is our own policy, not the network.
+  let fpBlockedDoc = '';
   p.armFetch(({ resourceType, url }) => {
     fpPausedTotal++; fpLastPausedAt = Date.now();
+    if (resourceType === 'Document' && !fpAllow(url) && !fpBlockedDoc) fpBlockedDoc = url;
     return (resourceType === 'Image' || resourceType === 'Font' || resourceType === 'Media' || !fpAllow(url)) ? 'fail' : 'continue';
   }, 'fail');
   p.cdp('Page.navigate', { url: __URLJSON__ }).then(r => { if (r && r.errorText) __navErr = r.errorText; }).catch(() => {});
@@ -342,6 +359,7 @@ LEANEOF
       await new Promise(r => setTimeout(r, 100));
     }
   }
+  if (__navErr === 'net::ERR_BLOCKED_BY_CLIENT' && fpBlockedDoc) console.log('UBFPBLOCKED ' + fpBlockedDoc);
   // NOTE: Fetch interception + the armed policy intentionally STAY ACTIVE
   // after the settle poll. Extraction runs next, then the page is closed by
   // taskSpace finish. Any late request the page fires in between is failed
@@ -407,7 +425,7 @@ OUTEOF
   [ "${UB_SETTLE:-}" = "0" ] && SETTLE_MS=0
   [ -n "${UB_SETTLE_MS:-}" ] && SETTLE_MS=$UB_SETTLE_MS
   SETTLEBLOCK=$(cat <<'SETLEOF'
-  if (!__navErr) {
+  if (!__navErr && __isPage) {
     const settleMaxMs = __SETTLE_MS__;
     if (settleMaxMs > 0) {
       const settleStart = Date.now();
@@ -431,15 +449,16 @@ SETLEOF
   case "$SETTLE_MS" in ''|*[!0-9]*) SETTLE_MS=4000 ;; esac
   case "$SETTLE_MIN" in ''|*[!0-9]*) SETTLE_MIN=100 ;; esac
   SETTLEBLOCK=${SETTLEBLOCK/__SETTLE_MS__/$SETTLE_MS}
-  SETTLEBLOCK=${SETTLEBLOCK/__SETTLE_MIN__/$SETTLE_MIN}
+  # __SETTLE_MIN__ is filled per attempt in run_attempt (see the retry note).
   TMPJS=$(mktemp /tmp/meta-muse-ultra-XXXXXX.js)
   RAW=$(mktemp /tmp/meta-muse-ultra-raw-XXXXXX.txt)
   OUT=$(mktemp /tmp/meta-muse-ultra-out-XXXXXX.txt)
   trap 'rm -f "$TMPJS" "$RAW" "$OUT"' EXIT
 
-  run_attempt() { # snapcall trimmode -> fills $OUT, returns museUltra rc
-    local snapcall="$1" trim="$2"
+  run_attempt() { # snapcall trimmode [settle_min] -> fills $OUT, returns museUltra rc
+    local snapcall="$1" trim="$2" smin="${3:-$SETTLE_MIN}"
     local logline="console.log($snapcall);"
+    local settleblock=${SETTLEBLOCK/__SETTLE_MIN__/"$smin"}
     [ "$LEAN" = "1" ] && logline="$LOGCALL"
     cat > "$TMPJS" <<EOF
 let t;
@@ -465,7 +484,14 @@ $NAVBLOCK
   // cause; the chrome-error: URL is the fallback signal.
   if (!__navErr) { try { const __h = await p.evaluate('location.href'); if (/^chrome-error:/.test(String(__h))) __navErr = 'chrome-error'; } catch (e) {} }
   if (__navErr) console.log('UBNAVERR ' + __navErr);
-$SETTLEBLOCK
+  // Document type (2026-12 round 2): a PDF (or image, archive ...) opened
+  // in the browser has no page text; it used to wait out the settle cap
+  // and come back F-EMPTY. Named here, judged F-TYPE by run.sh like L0.
+  let __ctype = '';
+  if (!__navErr) { try { __ctype = String(await p.evaluate('document.contentType') || '').toLowerCase(); } catch (e) {} }
+  if (__ctype) console.log('UBCTYPE ' + __ctype);
+  const __isPage = !__ctype || /^(text\/|application\/(xhtml\+xml|json|xml|javascript|x-javascript|ecmascript)$|application\/[a-z0-9.+-]*\+(json|xml)$)/.test(__ctype);
+$settleblock
   try { const __hs = await p.httpStatus(); if (__hs) console.log('UBHTTPSTATUS ' + __hs); } catch (e) {}
   try { const __auth = await p.evaluate(() => { const pw = !!document.querySelector('input[type="password"]'); if (!pw) return ''; const lp = /(log[-_]?in|sign[-_]?in)/i.test(location.pathname); const bl = document.body ? (document.body.innerText || '').length : 0; return (lp || bl < 2000) ? 'UBAUTHSENTINEL' : ''; }); if (__auth) console.log(__auth); } catch (e) {}
   $logline
@@ -488,9 +514,16 @@ EOF
     VIA=full
     [ "$LEAN" = "1" ] && VIA=lean
     CHARS=0; [ $RC -eq 0 ] && CHARS=$(wc -m < "$OUT")
-    if [ "$LEAN" != "1" ] && [ "${SETUP_FAIL:-0}" != "1" ] && ! grep -q '^UBNAVERR ' "$RAW" 2>/dev/null && { [ $RC -ne 0 ] || [ "$CHARS" -lt 100 ]; }; then
+    if [ "$LEAN" != "1" ] && [ "${SETUP_FAIL:-0}" != "1" ] && ! grep -q '^UBNAVERR ' "$RAW" 2>/dev/null && ! ub_not_page "$RAW" && { [ $RC -ne 0 ] || [ "$CHARS" -lt 100 ]; }; then
       # same-lane different attempt: viewport snapshot (giant pages time out on full_page)
-      RC2=0; run_attempt 'await p.snapshot()' text || RC2=$?
+      # A short body on attempt 1 already waited out the late-render
+      # settle (up to UB_SETTLE_MS for a body under UB_SETTLE_MIN_CHARS);
+      # the retry re-navigates the same page, so it must not pay that wait
+      # again (2026-12 round 2: short pages and PDFs went 2.2s -> 8.8s).
+      # After a failed attempt 1 (rc != 0, e.g. a giant page) nothing was
+      # waited out yet, so the retry keeps the full settle.
+      RSMIN=$SETTLE_MIN; [ $RC -eq 0 ] && RSMIN=0
+      RC2=0; run_attempt 'await p.snapshot()' text "$RSMIN" || RC2=$?
       CHARS2=0; [ $RC2 -eq 0 ] && CHARS2=$(wc -m < "$OUT")
       if [ $RC2 -eq 0 ] && [ "$CHARS2" -ge "$CHARS" ]; then RC=$RC2; CHARS=$CHARS2; VIA=viewport; fi
     fi
@@ -558,10 +591,28 @@ EOF
   # Navigation failed (2026-12 fix): the body is Chrome's own error page,
   # never the site. F-NET, exit 1, no body. An error status from the server
   # itself (an empty 4xx/5xx shows Chrome's page too) stays F-HTTP below.
+  FPBLOCKED=$(grep -m1 '^UBFPBLOCKED ' "$RAW" 2>/dev/null | sed 's/^UBFPBLOCKED //' || true)
+  sed -i '/^UBFPBLOCKED /d;/^UBCTYPE /d' "$OUT" 2>/dev/null || true
+  CHARS=$(wc -m < "$OUT")
   if [ -n "$NAVERR" ] && ! { [ -n "$HTTPSTATUS" ] && [ "$HTTPSTATUS" -ge 400 ]; }; then
     [ "${UB_DEBUG:-}" = "1" ] && cat "$OUT" >&2
     LANDED_EXTRA=""  # chrome-error:// is not a place the site sent us
+    # First-party strict mode failed the redirect target itself (2026-12
+    # round 2): that is our own policy, not the network. Say where the
+    # site tried to send us, as the landed fields always did for --fp.
+    if [ "$NAVERR" = "net::ERR_BLOCKED_BY_CLIENT" ] && [ -n "$FPBLOCKED" ]; then
+      LANDED_EXTRA=$(python3 -c 'import sys; from urllib.parse import urlparse; a=(urlparse(sys.argv[1]).hostname or "").lower(); b=(urlparse(sys.argv[2]).hostname or "").lower(); print(f" landed_elsewhere=1 from_host={a} to_host={b}" if a and b and a != b else "")' "$URL" "$FPBLOCKED" 2>/dev/null || true)
+      LANDED_EXTRA="$LANDED_EXTRA fp_blocked=1"
+      result_line "$MODE" fail F-EMPTY 0 "$VIA"; exit 1
+    fi
     result_line "$MODE" fail F-NET 0 "$VIA"; exit 1
+  fi
+  # Not a page (2026-12 round 2): a PDF or other file the browser opened
+  # has no text to read. F-TYPE with the type named, like L0; a PDF goes
+  # to pdf.sh (chain.sh says so in next_action).
+  if ub_not_page "$RAW"; then
+    LANDED_EXTRA="$LANDED_EXTRA ctype=$(ub_ctype "$RAW")"
+    result_line "$MODE" fail F-TYPE 0 "$VIA"; exit 1
   fi
   # Login wall (2026-11-27 audit fix, MUSE-002): the generated script probes
   # the live DOM for a password field (dynamic forms included) and prints a

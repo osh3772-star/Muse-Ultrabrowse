@@ -27,11 +27,13 @@ export UB_DOCTOR_PROBE=0
 PORT=8937
 PASS=0; FAIL=0
 cleanup() {
+  [ -f "$T/kw.pid" ] && kill "$(cat "$T/kw.pid")" 2>/dev/null
   "$T/run.sh" stop >/dev/null 2>&1 || true
   fuser -k "$PORT/tcp" 2>/dev/null || true
   fuser -k "18981/tcp" 2>/dev/null || true
   pkill -f "^bash $T/idle-stop.sh" 2>/dev/null || true
   pkill -f "^bash $T/stubtree/idle-stop.sh" 2>/dev/null || true
+  pkill -f "^bash $T/kwtree/idle-stop.sh" 2>/dev/null || true
   rm -rf "$T"
 }
 trap cleanup EXIT
@@ -387,6 +389,26 @@ for FL in --fp --lean; do
   (cd "$SB" && env -u HTTPS_PROXY -u https_proxy MUSE_ULTRA_STATE_DIR="$T/stub-state" timeout 30 ./run.sh read $FL "http://127.0.0.1:$PORT/s?a=1&b=2" >/dev/null 2>&1)
   check "run.sh read $FL keeps & in the URL" 's?a=1&b=2"' "$(cat "$SB/captured.js" 2>/dev/null)"
 done
+# keep-warm turns idle auto-stop back on when it ends, unless the keep
+# flag was set before it (bug 8, round 2). Own tree with a stub client that
+# reports every daemon up, and its own HOME: keep-warm names the instance
+# state dirs under $HOME itself, and the suite must never start or touch
+# a daemon there.
+KW="$T/kwtree"; mkdir -p "$KW" "$T/kwhome"; cp "$T"/*.sh "$T"/*.py "$T"/*.mjs "$T/config.env" "$KW/"
+printf '%s\n' "if (process.argv.includes('--status')) console.log('{\"daemon\":\"up\",\"chrome\":\"up\"}');" "process.exit(0);" > "$KW/cdp-client.mjs"
+kw_start() { (cd "$KW" && exec env HOME="$T/kwhome" MUSE_ULTRA_STATE_DIR="$T/kw-state" UB_KEEP_WARM_INTERVAL=1 ./keep-warm.sh >/dev/null 2>&1) & echo $! > "$T/kw.pid"; }
+kw_stop() { kill -TERM "$(cat "$T/kw.pid")" 2>/dev/null; for i in $(seq 1 40); do kill -0 "$(cat "$T/kw.pid")" 2>/dev/null || break; sleep 0.25; done; }
+rm -f "$KW/.chain-state/keep"
+kw_start; sleep 2
+check "keep-warm sets the keep flag while it runs" 'set' "$([ -f "$KW/.chain-state/keep" ] && echo set || echo unset)"
+kw_stop
+check "keep-warm process ends on TERM" 'gone' "$(kill -0 "$(cat "$T/kw.pid")" 2>/dev/null && echo alive || echo gone)"
+check "keep-warm clears the keep flag when it ends" 'unset' "$([ -f "$KW/.chain-state/keep" ] && echo set || echo unset)"
+(cd "$KW" && MUSE_ULTRA_STATE_DIR="$T/kw-state" ./run.sh keep >/dev/null 2>&1)
+kw_start; sleep 2; kw_stop
+check "keep-warm leaves a keep flag set before it" 'set' "$([ -f "$KW/.chain-state/keep" ] && echo set || echo unset)"
+check "keep-warm in the suite touched no real state dir" 'none' "$([ -e "$T/kwhome/.local/share/muse-ultra-browser/cdp-daemon.sock" ] && echo touched || echo none)"
+pkill -f "^bash $KW/idle-stop.sh" 2>/dev/null || true
 # Missing browser: F-SETUP at once, not F-NET after ~40s.
 printf '#!/usr/bin/env bash\necho "no Chromium binary found. Tried: (test)" >&2\nexit 1\n' > "$T/nochrome.sh"; chmod +x "$T/nochrome.sh"
 S0=$(date +%s)
@@ -446,6 +468,23 @@ check "doctor fails an open port that is no proxy" 'FAIL  proxy        port open
 check "doctor fails a proxy spoken in the wrong scheme" 'FAIL  proxy' "$(doctor_proxy "http://127.0.0.1:$SOCKSPORT")"
 kill "$(cat "$T/socks.pid")" 2>/dev/null || true
 fuser -k "$SOCKSPORT/tcp" 2>/dev/null || true
+# An allowlisting proxy that refuses only the probe host is up: WARN, not
+# FAIL (round 2). A proxy asking for credentials still FAILs.
+CPPORT=18982
+for CPS in 403 407; do
+  fuser -k "$CPPORT/tcp" 2>/dev/null || true
+  (cd "$T" && nohup python3 -I "$HERE/connectproxy.py" "$CPPORT" "$CPS" > "$T/cp.out" 2>&1 & echo $! > "$T/cp.pid")
+  for i in $(seq 1 20); do (exec 3<>"/dev/tcp/127.0.0.1/$CPPORT") 2>/dev/null && break; sleep 0.25; done
+  CPOUT=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy -u NO_PROXY -u no_proxy MUSE_ULTRA_STATE_DIR="$T/doctor-state" UB_PROXY="http://127.0.0.1:$CPPORT" UB_DOCTOR_PROBE=1 UB_DOCTOR_PROBE_URL="https://ub-allow-test.invalid/" UB_DOCTOR_PROBE_TIMEOUT=3 bash doctor.sh 2>/dev/null | awk '$2 == "proxy"')
+  if [ "$CPS" = 403 ]; then
+    check "doctor warns, not fails, when the proxy refuses only the probe host" 'WARN  proxy        working:' "$CPOUT"
+    check "doctor names the refusal" 'CONNECT http=403' "$CPOUT"
+  else
+    check "doctor still fails a proxy that wants credentials" 'FAIL  proxy' "$CPOUT"
+  fi
+  kill "$(cat "$T/cp.pid")" 2>/dev/null || true
+done
+fuser -k "$CPPORT/tcp" 2>/dev/null || true
 
 # --- generated read/open script against a mock page (2026-12) ---
 # tests/mock-client.mjs stands in for the daemon: no browser needed, so the
@@ -477,6 +516,33 @@ CMOUT=$(MOCK_NAV=neterr mk ./chain.sh read "http://127.0.0.1:$((PORT + 50))/noth
 check "chain does not report a failed navigation as ok" 'final lane=L1 status=fail code=F-NET' "$CMOUT"
 check "chain final line carries nav_error" 'nav_error=net::ERR_CONNECTION_REFUSED' "$CMOUT"
 check "chain failed navigation exit code is not 0" 'rc=3' "rc=$CMRC"
+# --- round 2 (2026-12): fp policy blocks, file types, retry wait ---
+FPB=$(MOCK_NAV=fpblocked mk ./run.sh read --fp "http://127.0.0.1:$PORT/public" | grep '^%%CHAIN%%')
+check "fp policy block is not F-NET" 'status=fail code=F-EMPTY' "$FPB"
+check "fp policy block reports where it landed" 'landed_elsewhere=1 from_host=127.0.0.1 to_host=elsewhere.invalid fp_blocked=1' "$FPB"
+check "fp policy block keeps the browser's error code" 'nav_error=net::ERR_BLOCKED_BY_CLIENT' "$FPB"
+check "fp read of a plain network error stays F-NET" 'code=F-NET' "$(MOCK_NAV=neterr mk ./run.sh read --fp "http://127.0.0.1:$PORT/public" | grep '^%%CHAIN%%')"
+S0=$(date +%s)
+MPDF=$(MOCK_CTYPE=application/pdf MOCK_TEXT='' mk ./run.sh read "http://127.0.0.1:$PORT/public" | grep '^%%CHAIN%%')
+check "L1 read of a PDF is F-TYPE, not F-EMPTY" 'code=F-TYPE' "$MPDF"
+check "L1 F-TYPE names the type" 'ctype=application/pdf' "$MPDF"
+check "L1 F-TYPE does not wait out the settle cap" 'fast' "$([ $(( $(date +%s) - S0 )) -le 2 ] && echo fast || echo slow)"
+check "L1 open of an image is F-TYPE" 'ctype=image/png' "$(MOCK_CTYPE=image/png mk ./run.sh open "http://127.0.0.1:$PORT/public" | grep '^%%CHAIN%%')"
+check "L1 plain text stays a page" 'status=ok' "$(MOCK_CTYPE=text/plain mk ./run.sh read "http://127.0.0.1:$PORT/public" | grep '^%%CHAIN%%')"
+check "L1 JSON stays a page" 'status=ok' "$(MOCK_CTYPE=application/json mk ./run.sh read "http://127.0.0.1:$PORT/public" | grep '^%%CHAIN%%')"
+CTOUT=$(MOCK_CTYPE=application/pdf mk ./chain.sh open "http://127.0.0.1:$PORT/public"); CTRC=$?
+check "chain L1 F-TYPE points a PDF to pdf.sh" 'code=F-TYPE path=L1:F-TYPE' "$CTOUT"
+check "chain L1 F-TYPE next action" 'next_action=pdf.sh ctype=application/pdf' "$CTOUT"
+check "chain L1 F-TYPE exit code is 1" 'rc=1' "rc=$CTRC"
+# A short page waits the settle cap once; the viewport retry must not wait
+# it again (it went 2.2s -> 8.8s on a real browser). Cap 3000ms here:
+# one wait + retry is ~4s, two waits are 6s+.
+S0=$(date +%s.%N)
+SHORT=$(MOCK_TEXT='Hi.' UB_SETTLE_MS=3000 mk ./run.sh read "http://127.0.0.1:$PORT/public" | grep '^%%CHAIN%%')
+SHORT_S=$(awk -v s="$S0" -v e="$(date +%s.%N)" 'BEGIN{printf "%.1f", e-s}')
+check "short page is still F-EMPTY" 'code=F-EMPTY' "$SHORT"
+check "short page took the viewport retry" 'via=viewport' "$SHORT"
+check "viewport retry does not repeat the settle wait" 'once' "$(awk -v t="$SHORT_S" 'BEGIN{print (t+0 < 5.5) ? "once" : "twice:" t}')"
 
 # --- L1 (run.sh + daemon) ---
 if [ "${UB_TEST_SKIP_L1:-}" != "1" ]; then
@@ -509,6 +575,32 @@ if [ "${UB_TEST_SKIP_L1:-}" != "1" ]; then
   check "L1 open snapshots a body rendered at 900ms" 'public documentation' "$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 90 ./run.sh open "http://127.0.0.1:$PORT/late900" 2>/dev/null)"
   SP=$(stat -c '%a' "$MUSE_ULTRA_STATE_DIR/cdp-daemon.sock" 2>/dev/null || echo '?')
   check "004 daemon socket is owner-only" '600' "$SP"
+  # --- round 2 (2026-12) in a real browser ---
+  S0=$(date +%s.%N); L1PDF=$(l1 doc.pdf); L1PDF_S=$(awk -v s="$S0" -v e="$(date +%s.%N)" 'BEGIN{printf "%.1f", e-s}')
+  check "L1 read of a PDF is F-TYPE" 'code=F-TYPE' "$L1PDF"
+  check "L1 PDF F-TYPE names the type" 'ctype=application/pdf' "$L1PDF"
+  check "L1 PDF answer comes without the settle wait" 'fast' "$(awk -v t="$L1PDF_S" 'BEGIN{print (t+0 < 3) ? "fast" : "slow:" t}')"
+  check "chain open of a PDF points to pdf.sh" 'next_action=pdf.sh' "$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 120 ./chain.sh open "http://127.0.0.1:$PORT/doc.pdf" 2>/dev/null)"
+  check "L1 JSON document is still read" 'status=ok' "$(l1 data.json)"
+  S0=$(date +%s.%N); L1TINY=$(l1 tiny); L1TINY_S=$(awk -v s="$S0" -v e="$(date +%s.%N)" 'BEGIN{printf "%.1f", e-s}')
+  check "L1 short page is F-EMPTY" 'code=F-EMPTY' "$L1TINY"
+  check "L1 short page pays the settle wait once" 'once' "$(awk -v t="$L1TINY_S" 'BEGIN{print (t+0 < 7.5) ? "once" : "twice:" t}')"
+  # Chrome starts with the Google background requests switched off
+  # (time query, AI mode eligibility, search preconnect; net-log measured)
+  CHCMD=$(for d in /proc/[0-9]*; do a=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null) || continue; case "$a" in *"--user-data-dir=$T/profile "*) echo "$a"; break ;; esac; done)
+  check "Chrome starts with Google background requests off" 'NetworkTimeServiceQuerying,AimEnabled,AimServerRequestOnStartupEnabled,AimServerEligibilityEnabled,PreconnectToSearch' "$CHCMD"
+  # A daemon killed hard leaves its Chrome holding the profile lock: the
+  # next daemon must clear it, and stop must too (bug 4, round 2).
+  for ROUND in 1 2; do
+    (cd "$T" && env -u HTTPS_PROXY -u https_proxy ./run.sh warm >/dev/null 2>&1)
+    DPID=$(cat "$MUSE_ULTRA_STATE_DIR/cdp-daemon.pid" 2>/dev/null || echo 0)
+    [ "$DPID" -gt 1 ] && kill -9 "$DPID" 2>/dev/null; sleep 1
+    check "after a hard daemon kill the next read works (round $ROUND)" 'status=ok' "$(l1 public)"
+  done
+  DPID=$(cat "$MUSE_ULTRA_STATE_DIR/cdp-daemon.pid" 2>/dev/null || echo 0)
+  [ "$DPID" -gt 1 ] && kill -9 "$DPID" 2>/dev/null; sleep 1
+  (cd "$T" && ./run.sh stop >/dev/null 2>&1); sleep 1
+  check "stop clears an orphaned Chrome on this profile" 'none' "$(pgrep -f -- "--user-data-dir=$T/profile" >/dev/null 2>&1 && echo alive || echo none)"
 
   # --- chain.sh vault-aware routing (2026-11-28) ---
   COUT=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy AGENT_VAULT_META="$VMETA" timeout 120 ./chain.sh open "http://127.0.0.1:$PORT/login" 2>/dev/null); CRC=$?
@@ -596,6 +688,17 @@ EOF
   check "pdf output carries the %PDF- magic" '%PDF-' "$MAGIC"
   POUT=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 120 ./run.sh pdf "http://127.0.0.1:9/nope" "$T/nope.pdf" 2>/dev/null)
   check "pdf navigation failure is F-NET, not a PDF of the error page" 'code=F-NET' "$POUT"
+  check "pdf navigation failure names the error" 'nav_error=net::ERR_UNSAFE_PORT' "$POUT"
+  # round 2: an error status is not a page to print
+  rm -f "$T/nf.pdf"
+  POUT=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 120 ./run.sh pdf "http://127.0.0.1:$PORT/gone404" "$T/nf.pdf" 2>/dev/null)
+  check "pdf of a 404 page is F-HTTP" 'code=F-HTTP' "$POUT"
+  check "pdf of a 404 page carries http=404" 'http=404' "$POUT"
+  check "pdf of a 404 page writes no file" 'nofile' "$([ -f "$T/nf.pdf" ] && echo file || echo nofile)"
+  check "pdf of a 500 page is F-HTTP" 'http=500' "$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 120 ./run.sh pdf "http://127.0.0.1:$PORT/e500" "$T/e5.pdf" 2>/dev/null)"
+  POUT=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 120 ./run.sh pdf "http://localhost:$PORT/redir" "$T/x2.pdf" 2>/dev/null)
+  check "pdf cross-host redirect is a policy block, not F-NET" 'code=F-EMPTY' "$POUT"
+  check "pdf cross-host redirect names the target" 'landed_elsewhere=1 from_host=localhost to_host=127.0.0.1 fp_blocked=1' "$POUT"
   (cd "$T" && ./run.sh pdf "http://127.0.0.1:$PORT/public" "$T/x.pdf" --bogus >/dev/null 2>&1); PRC=$?
   check "pdf unknown option exits 2" 'rc=2' "rc=$PRC"
   # --- round 3 (2026-11-30): dialog auto-dismiss + landed host ---
@@ -632,6 +735,9 @@ EOF
   L1FPX=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 90 ./run.sh read --fp "http://localhost:$PORT/redir" 2>/dev/null | grep '^%%CHAIN%%')
   check "L1 fp cross-host is blocked by policy, verdict intact" 'status=fail' "$L1FPX"
   check "L1 fp cross-host reports the miss" 'landed_elsewhere=1' "$L1FPX"
+  # round 2: the policy block is our own, not a network failure
+  check "L1 fp cross-host is not F-NET" 'code=F-EMPTY' "$L1FPX"
+  check "L1 fp cross-host names the blocked target" 'from_host=localhost to_host=127.0.0.1 fp_blocked=1' "$L1FPX"
   VREGEX=$(cd "$T" && node -e '
 const src = require("fs").readFileSync("vault-login.mjs", "utf8");
 const m = src.match(/const isVerify = .*?\/([^/]+)\/i\.test/);

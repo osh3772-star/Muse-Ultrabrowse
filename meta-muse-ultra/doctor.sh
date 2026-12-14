@@ -195,7 +195,16 @@ elif timeout 5 bash -c "exec 3<>/dev/tcp/$UB_PROXY_HOST/$UB_PROXY_PORT" 2>/dev/n
       esac
       case "$PROBE_CONNECT" in 4??|5??) HINT="the proxy refused the tunnel (CONNECT http=$PROBE_CONNECT)" ;; esac
       [ "$PROBE_HTTP" = "407" ] && HINT="the proxy asks for credentials (http=407)"
-      bad "proxy" "port open but a request through it failed: $UB_PROXY_HOST:$UB_PROXY_PORT -> $PROBE_HOST ($HINT) — L0 fetches will fail"
+      # A proxy that ANSWERED the tunnel request with a status of its own
+      # is up and speaking HTTP; refusing this one target is its policy
+      # (an allowlist), not a broken proxy (2026-12 round 2: an
+      # allowlisting proxy failed doctor on the default probe host while
+      # every allowed site worked). 407 (credentials) stays a failure.
+      case "$PROBE_CONNECT" in
+        407) bad "proxy" "port open but a request through it failed: $UB_PROXY_HOST:$UB_PROXY_PORT -> $PROBE_HOST (the proxy asks for credentials, CONNECT http=407) — L0 fetches will fail" ;;
+        4??|5??) warn "proxy" "working: $UB_PROXY_HOST:$UB_PROXY_PORT answers, but refused the probe target $PROBE_HOST (CONNECT http=$PROBE_CONNECT) — likely an allowlist; set UB_DOCTOR_PROBE_URL to a site it allows to check the round trip" ;;
+        *) bad "proxy" "port open but a request through it failed: $UB_PROXY_HOST:$UB_PROXY_PORT -> $PROBE_HOST ($HINT) — L0 fetches will fail" ;;
+      esac
     fi
   fi
 else

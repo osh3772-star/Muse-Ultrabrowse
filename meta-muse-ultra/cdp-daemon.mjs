@@ -59,7 +59,7 @@
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { mkdirSync, writeFileSync, rmSync, openSync, existsSync, readdirSync, statSync, chmodSync, lstatSync, readlinkSync, writeSync } from 'node:fs';
+import { mkdirSync, writeFileSync, rmSync, openSync, existsSync, readdirSync, readFileSync, statSync, chmodSync, lstatSync, readlinkSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir, hostname } from 'node:os';
 import util from 'node:util';
@@ -281,7 +281,58 @@ function clearStaleSingletonLock() {
   try { writeSync(2, 'cdp-daemon: cleared stale SingletonLock (' + target + ')\n'); } catch {}
 }
 
+// Orphaned Chrome (2026-12 round 2): a daemon killed with SIGKILL leaves
+// its Chrome running on this profile. That Chrome holds SingletonLock
+// with a LIVE pid, so clearStaleSingletonLock rightly keeps the lock and
+// every later launch failed (F-SETUP chrome_start) until someone killed
+// Chrome by hand. Only one daemon runs per state dir and only the daemon
+// launches Chrome on PROFILE, so a Chrome found at launch on exactly this
+// --user-data-dir (an exact argument match: another instance's profile
+// never matches) is an orphan of an earlier daemon here. Stop it.
+function profileChromePids() {
+  const want = `--user-data-dir=${PROFILE}`;
+  const out = [];
+  for (const d of readdirSync('/proc')) {
+    if (!/^\d+$/.test(d) || Number(d) === process.pid) continue;
+    let args;
+    try { args = readFileSync(`/proc/${d}/cmdline`, 'utf8').split('\0'); } catch { continue; }
+    if (args.includes(want)) out.push(Number(d));
+  }
+  return out;
+}
+// A Chrome whose parent is another LIVE daemon is that daemon's, not an
+// orphan (a SIGKILLed daemon's Chrome is re-parented to init or a
+// subreaper): never touch it.
+function ownedByOtherDaemon(pids) {
+  for (const pid of pids) {
+    let ppid = 0;
+    try { ppid = Number((readFileSync(`/proc/${pid}/status`, 'utf8').match(/^PPid:\s+(\d+)/m) || [])[1] || 0); } catch { continue; }
+    if (ppid <= 1 || ppid === process.pid || pids.includes(ppid)) continue;
+    let pargs = '';
+    try { pargs = readFileSync(`/proc/${ppid}/cmdline`, 'utf8'); } catch { continue; }
+    if (pargs.includes('cdp-daemon.mjs')) return ppid;
+  }
+  return 0;
+}
+async function reapOrphanChrome() {
+  let pids = profileChromePids();
+  if (!pids.length) return 0;
+  const owner = ownedByOtherDaemon(pids);
+  if (owner) {
+    try { writeSync(2, `cdp-daemon: chrome on this profile belongs to live daemon pid ${owner}; not touching it\n`); } catch {}
+    return 0;
+  }
+  const n = pids.length;
+  for (const p of pids) { try { process.kill(p, 'SIGTERM'); } catch {} }
+  for (let i = 0; i < 30 && (pids = profileChromePids()).length; i++) await new Promise(r => setTimeout(r, 100));
+  for (const p of pids) { try { process.kill(p, 'SIGKILL'); } catch {} }
+  for (let i = 0; i < 20 && profileChromePids().length; i++) await new Promise(r => setTimeout(r, 100));
+  try { writeSync(2, `cdp-daemon: stopped ${n} orphaned chrome process(es) on this profile\n`); } catch {}
+  return n;
+}
+
 async function launchChrome() {
+  await reapOrphanChrome();
   // Fixed-ish port (never 0: Chrome reports navigator.webdriver=true on an
   // OS-assigned debugging port — same reasoning as ego-linux's launcher).
   // MUSE_ULTRA_CDP_PORT pins the first candidate when set.

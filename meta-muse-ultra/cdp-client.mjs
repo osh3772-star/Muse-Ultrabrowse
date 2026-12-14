@@ -46,16 +46,28 @@ async function waitGone(pid, ms) {
   for (let t = 0; t < ms; t += 100) { if (!alive(pid)) return true; await sleep(100); }
   return !alive(pid);
 }
-function killProfileChrome() {
+function killProfileChrome({ orphansOnly = false } = {}) {
   // Chrome launched for THIS profile only (matched by its exact
   // --user-data-dir argument); a SIGKILLed daemon cannot do this itself.
+  // orphansOnly: leave it alone if its parent is a live daemon (round 2).
   const want = `--user-data-dir=${PROFILE}`;
-  let n = 0;
+  const pids = [];
   for (const d of readdirSync('/proc')) {
     if (!/^\d+$/.test(d)) continue;
     const cmd = cmdlineOf(d);
-    if (cmd && cmd.includes(want)) { try { process.kill(Number(d), 'SIGKILL'); n++; } catch {} }
+    if (cmd && cmd.includes(want)) pids.push(Number(d));
   }
+  if (orphansOnly) {
+    for (const pid of pids) {
+      let ppid = 0;
+      try { ppid = Number((readFileSync(`/proc/${pid}/status`, 'utf8').match(/^PPid:\s+(\d+)/m) || [])[1] || 0); } catch { continue; }
+      if (ppid <= 1 || pids.includes(ppid)) continue;
+      const pc = cmdlineOf(ppid);
+      if (pc && pc.some(a => a.endsWith('cdp-daemon.mjs'))) return 0;
+    }
+  }
+  let n = 0;
+  for (const pid of pids) { try { process.kill(pid, 'SIGKILL'); n++; } catch {} }
   return n;
 }
 async function politeStop() {
@@ -74,8 +86,12 @@ async function stopDaemon() {
   const pid = daemonPid();
   const replied = await politeStop();
   if (!pid) {
-    // No live daemon on record: nothing left but a possibly stale socket.
+    // No live daemon on record: nothing left but a possibly stale socket
+    // and, after a daemon was SIGKILLed, its orphaned Chrome on this
+    // profile (2026-12 round 2: stop used to leave it holding the lock).
     if (!replied) { try { rmSync(SOCK, { force: true }); } catch {} }
+    const chromes = killProfileChrome({ orphansOnly: true });
+    if (chromes) console.error(`cdp-client: no daemon running; killed ${chromes} orphaned chrome process(es) on this profile`);
     return 0;
   }
   if (await waitGone(pid, replied ? 2500 : 500)) return 0;

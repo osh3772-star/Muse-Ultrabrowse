@@ -9,6 +9,11 @@
 //   MOCK_RENDER_MS=<ms>            body is empty until this long after
 //                                  navigation, then MOCK_TEXT appears
 //   MOCK_STATUS=<n>                document HTTP status (default 200)
+//   MOCK_NAV=fpblocked             the armed Fetch policy is asked about a
+//                                  cross-host Document (a redirect target);
+//                                  if it fails it, navigate answers
+//                                  ERR_BLOCKED_BY_CLIENT (round 2)
+//   MOCK_CTYPE=<mime>              document.contentType (default text/html)
 // Called with arguments (--stop, --ping ...) it does nothing and exits 0.
 import { readFileSync } from 'node:fs';
 
@@ -19,6 +24,8 @@ const RENDER_MS = Number(process.env.MOCK_RENDER_MS || 0);
 const STATUS = Number(process.env.MOCK_STATUS || 200);
 const TEXT = process.env.MOCK_TEXT || ('Late rendered article text. '.repeat(20)).trim();
 const ERRTEXT = 'net::ERR_CONNECTION_REFUSED';
+const CTYPE = process.env.MOCK_CTYPE || 'text/html';
+let fetchPolicy = null;
 const ERRPAGE = 'This site can’t be reached 127.0.0.1 refused to connect. Try: Checking the connection Checking the proxy and the firewall ERR_CONNECTION_REFUSED Reload Details';
 
 let navAt = 0;
@@ -32,6 +39,7 @@ globalThis.location = { get href() { return href; } };
 globalThis.document = {
   get readyState() { return 'complete'; },
   get title() { return 'mock'; },
+  get contentType() { return CTYPE; },
   get body() { return { get innerText() { return bodyText(); }, get textContent() { return bodyText(); } }; },
   querySelector() { return null; },
   querySelectorAll() { return []; },
@@ -39,6 +47,10 @@ globalThis.document = {
 
 function navigate(url) {
   navAt = Date.now();
+  if (NAV === 'fpblocked' && fetchPolicy && fetchPolicy({ url: 'http://elsewhere.invalid/landing', method: 'GET', resourceType: 'Document', requestId: 'r1' }) === 'fail') {
+    href = 'chrome-error://chromewebdata/';
+    return { errorText: 'net::ERR_BLOCKED_BY_CLIENT' };
+  }
   if (NAV === 'neterr' || NAV === 'chromeerr') { href = 'chrome-error://chromewebdata/'; return NAV === 'neterr' ? { errorText: ERRTEXT } : { frameId: 'f' }; }
   href = url;
   return { frameId: 'f' };
@@ -49,7 +61,7 @@ const page = {
     if (method === 'Page.navigate') return navigate(params.url);
     return {};
   },
-  armFetch() {}, disarmFetch() {},
+  armFetch(policy) { fetchPolicy = policy; }, disarmFetch() { fetchPolicy = null; },
   async goto(url) {
     const r = navigate(url);
     if (r.errorText) throw new Error('net_error: ' + r.errorText + ' for ' + url);

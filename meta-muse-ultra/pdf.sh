@@ -70,22 +70,39 @@ const t = await taskSpace("ubpdf" + Date.now());
 const p = await t.newPage();
 try {
   try { await p.cdp('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] }); } catch (e) {}
-  p.armFetch(({ url }) => fpAllow(url) ? 'continue' : 'fail', 'fail');
-  p.cdp('Page.navigate', { url: $URLJSON }).catch(() => {});
+  // A Document the policy fails is a cross-host redirect target; the
+  // navigation then ends in ERR_BLOCKED_BY_CLIENT (our policy, not the
+  // network). errorText names any other navigation failure.
+  let navErr = '', blockedDoc = '';
+  p.armFetch(({ url, resourceType }) => {
+    if (fpAllow(url)) return 'continue';
+    if (resourceType === 'Document' && !blockedDoc) blockedDoc = url;
+    return 'fail';
+  }, 'fail');
+  p.cdp('Page.navigate', { url: $URLJSON }).then(r => { if (r && r.errorText) navErr = r.errorText; }).catch(() => {});
   const start = Date.now();
   let lastLen = -1, stable = 0;
   while (Date.now() - start < 15000) {
     let st = null;
     try { st = await p.evaluate(() => ({ rs: document.readyState, len: (document.body ? (document.body.innerText || '').length : 0), href: location.href })); } catch (e) {}
-    if (st && /^chrome-error:/.test(st.href)) break;
+    if (navErr || (st && /^chrome-error:/.test(st.href))) break;
     if (st && (st.rs === 'complete' || st.rs === 'interactive')) {
       if (st.len === lastLen) { stable++; if (stable >= 3) break; } else { stable = 0; lastLen = st.len; }
     }
     await new Promise(r => setTimeout(r, 250));
   }
   const href = await p.evaluate(() => location.href).catch(() => '');
-  if (/^chrome-error:/.test(href) || href === 'about:blank') {
+  // HTTP status of the landed document (2026-12 round 2): a 404 or 500
+  // error page used to print into a valid PDF and come back ok.
+  let hs = 0;
+  try { hs = await p.httpStatus(); } catch (e) {}
+  if (hs) console.log('UBPDFHTTP ' + hs);
+  if (navErr) console.log('UBPDFNAVERR ' + navErr);
+  if (navErr === 'net::ERR_BLOCKED_BY_CLIENT' && blockedDoc) console.log('UBPDFBLOCKED ' + blockedDoc);
+  if (navErr || /^chrome-error:/.test(href) || href === 'about:blank') {
     console.log('UBPDFNAVFAIL ' + href);
+  } else if (hs >= 400) {
+    console.log('UBPDFHTTPFAIL ' + hs);
   } else {
     const opts = { paperWidth: $PW, paperHeight: $PH, landscape: $([ "$LANDSCAPE" = 1 ] && echo true || echo false), printBackground: $([ "$BG" = 1 ] && echo true || echo false) };
     if ($MARGIN_IN !== null) { opts.marginTop = $MARGIN_IN; opts.marginBottom = $MARGIN_IN; opts.marginLeft = $MARGIN_IN; opts.marginRight = $MARGIN_IN; }
@@ -114,8 +131,21 @@ esac
 if [ $rc -ne 0 ]; then
   result fail F-NET 0; exit 1
 fi
+HS=$(sed -n 's/^UBPDFHTTP \([0-9]*\)$/\1/p' "$RAW" | head -1)
+[ -n "$HS" ] && EXTRA="$EXTRA http=$HS"
 if grep -q '^UBPDFNAVFAIL' "$RAW"; then
+  NE=$(sed -n 's/^UBPDFNAVERR //p' "$RAW" | head -1 | tr -cd 'A-Za-z0-9_:.-')
+  BLK=$(sed -n 's/^UBPDFBLOCKED //p' "$RAW" | head -1)
+  if [ "$NE" = "net::ERR_BLOCKED_BY_CLIENT" ] && [ -n "$BLK" ]; then
+    # first-party policy failed a cross-host redirect: say where it went
+    EXTRA="$EXTRA$(python3 -c 'import sys; from urllib.parse import urlparse; a=(urlparse(sys.argv[1]).hostname or "").lower(); b=(urlparse(sys.argv[2]).hostname or "").lower(); print(f" landed_elsewhere=1 from_host={a} to_host={b}" if a and b and a != b else "")' "$URL" "$BLK" 2>/dev/null || true) fp_blocked=1 nav_error=$NE"
+    result fail F-EMPTY 0; exit 1
+  fi
+  [ -n "$NE" ] && EXTRA="$EXTRA nav_error=$NE"
   result fail F-NET 0; exit 1
+fi
+if grep -q '^UBPDFHTTPFAIL' "$RAW"; then
+  result fail F-HTTP 0; exit 1
 fi
 SRCPATH=$(sed -n 's/^UBPDFOK .*{"path":"\([^"]*\)".*/\1/p' "$RAW" | head -1)
 if [ -z "$SRCPATH" ] || [ ! -f "$SRCPATH" ]; then

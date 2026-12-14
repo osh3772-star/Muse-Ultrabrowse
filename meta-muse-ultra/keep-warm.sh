@@ -6,8 +6,11 @@
 # hand (it loops — stop the service or Ctrl-C to end it). While it
 # runs it re-asserts the keep flag every cycle, so idle auto-stop
 # stays off and a stopped/crashed daemon is re-warmed within one
-# interval. To go back to idle behaviour: stop the keeper first,
-# then `run.sh resume`.
+# interval. When the keeper ends (Ctrl-C, SIGTERM from systemd) it
+# turns idle auto-stop back on, unless the keep flag was already set
+# (`run.sh keep`) before it started — that choice is left as it was.
+# (2026-12 round 2: the flag used to stay behind, so the daemon never
+# idled out again until someone ran `run.sh resume`.)
 #
 # Env: UB_KEEP_WARM_INTERVAL — seconds between health checks (60).
 #
@@ -27,6 +30,20 @@ INTERVAL="${UB_KEEP_WARM_INTERVAL:-60}"
 # shellcheck source=instances.sh
 source "$HERE/instances.sh"
 mkdir -p "$HERE/.chain-state"
+KEEP_WAS_SET=0; [ -f "$HERE/.chain-state/keep" ] && KEEP_WAS_SET=1
+SLEEP_PID=""
+keeper_exit() {
+  trap - EXIT INT TERM
+  [ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null
+  if [ "$KEEP_WAS_SET" = "0" ]; then
+    "$HERE/run.sh" resume >/dev/null 2>&1 || rm -f "$HERE/.chain-state/keep"
+    echo "keep-warm: stopped; idle auto-stop back on"
+  else
+    echo "keep-warm: stopped; keep flag was set before the keeper, left on"
+  fi
+  exit 0
+}
+trap keeper_exit EXIT INT TERM
 touch "$HERE/.chain-state/keep"
 echo "keep-warm: resident mode on (interval ${INTERVAL}s, instances: main $UB_WARM_INSTANCES)"
 while true; do
@@ -45,5 +62,8 @@ while true; do
       esac
     )
   done
-  sleep "$INTERVAL"
+  # background sleep + wait: a TERM/INT runs the exit trap at once
+  # instead of after the whole interval
+  sleep "$INTERVAL" & SLEEP_PID=$!
+  wait "$SLEEP_PID"; SLEEP_PID=""
 done

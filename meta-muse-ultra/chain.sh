@@ -113,6 +113,11 @@ if [ "$MODE" = "open" ]; then
     FINAL_EXTRA=" setup=$(field "$T1" reason)"
     fin L1 fail F-SETUP "L1:F-SETUP" 3
   fi
+  if [ "$CODE" = "F-TYPE" ]; then
+    CT=$(field "$T1" ctype); FINAL_EXTRA=" ctype=$CT"
+    [ "$CT" = "application/pdf" ] && NEXT_ACTION=pdf.sh
+    fin L1 fail F-TYPE "L1:F-TYPE" 1
+  fi
   if [ "$CODE" = "F-AUTH" ] && [ -n "$VAULT_ENTRY" ]; then
     if try_auto_login; then
       "$HERE/run.sh" open "$URL" > "$T1" 2>/dev/null
@@ -197,6 +202,12 @@ fi
 if [ "$CODE" = "F-SETUP" ]; then
   FINAL_EXTRA=" setup=$(field "$T1" reason)"
   fin L1 fail F-SETUP "$PATHREC>L1:F-SETUP" 3
+fi
+# L1 opened a file, not a page (2026-12 round 2): same answer as L0's.
+if [ "$CODE" = "F-TYPE" ]; then
+  CT=$(field "$T1" ctype); FINAL_EXTRA=" ctype=$CT"
+  [ "$CT" = "application/pdf" ] && NEXT_ACTION=pdf.sh
+  fin L1 fail F-TYPE "$PATHREC>L1:F-TYPE" 1
 fi
 if [ "$CODE" = "F-AUTH" ] && [ -n "$VAULT_ENTRY" ]; then
   if try_auto_login; then
