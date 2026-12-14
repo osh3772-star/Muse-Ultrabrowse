@@ -329,6 +329,13 @@ async function launchChrome() {
     const m = stderrTail.match(/DevTools listening on (ws:\/\/\S+)/);
     if (m) stderrWsUrl = m[1];
   });
+  // Early-exit tracking (fail fast): when the wrapper exits before the
+  // DevTools endpoint shows up (no Chromium binary, bad flags, crash),
+  // stop polling at once and say why, instead of waiting out the full
+  // 20s poll and reporting a bare "never came up".
+  let earlyExit = null;
+  chromeProc.on('error', (e) => { earlyExit = earlyExit || { err: String(e && e.message || e) }; });
+  chromeProc.on('exit', (code, signal) => { earlyExit = earlyExit || { code, signal }; });
   chromeProc.on('exit', () => {
     chromeProc = null; ws = null; readyPromise = null; sessions.clear(); spaces.clear();
     dlBehaviorSet = false; downloads.clear(); downloadLog.length = 0;
@@ -338,10 +345,27 @@ async function launchChrome() {
   let ver = null;
   for (let i = 0; i < 200 && !ver; i++) {
     if (stderrWsUrl) { ver = { webSocketDebuggerUrl: stderrWsUrl }; break; }
+    // A launcher that exits 0 may have handed off to a browser that keeps
+    // running, so only a failed exit (or spawn error) ends the wait early.
+    if (earlyExit && (earlyExit.err || earlyExit.signal || earlyExit.code !== 0)) break;
     try { const r = await fetch(`http://127.0.0.1:${chromePort}/json/version`); if (r.ok) ver = await r.json(); } catch {}
     if (!ver) await new Promise(r => setTimeout(r, 100));
   }
-  if (!ver) throw new Error('chrome devtools endpoint never came up (see cdp-chrome.log)');
+  if (!ver) {
+    // UB_SETUP marks a local setup failure (no browser, browser died at
+    // start): run.sh reports it as F-SETUP, never as a site's F-NET, and
+    // resend-policy.sh does not resend it.
+    const tail = stderrTail.split('\n').map(l => l.trim()).filter(Boolean).slice(0, 3).join(' | ').slice(0, 400);
+    let why;
+    if (earlyExit && (earlyExit.err || earlyExit.signal || earlyExit.code !== 0)) {
+      why = earlyExit.err ? `chrome could not be started (${earlyExit.err})`
+        : `chrome exited before devtools came up (code=${earlyExit.code} signal=${earlyExit.signal})`;
+    } else {
+      why = 'chrome devtools endpoint never came up';
+      try { if (chromeProc) chromeProc.kill('SIGKILL'); } catch {}
+    }
+    throw new Error(`UB_SETUP ${why}${tail ? ': ' + tail : ''} (see cdp-chrome.log)`);
+  }
   ws = new WebSocket(ver.webSocketDebuggerUrl);
   await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
   ws.onmessage = onWsMessage;
@@ -1559,6 +1583,10 @@ async function runScript(code, emit, ctx) {
 // ---------------------------------------------------------------- Socket server
 try { rmSync(SOCK, { force: true }); } catch {}
 const server = createServer(sock => {
+  // utf8 decoder (2026-12 fix): `buf += chunk` decoded every chunk on its
+  // own, so a multi-byte character split across chunks became U+FFFD
+  // (measured: a 180 KB Korean script arrived corrupted).
+  sock.setEncoding('utf8');
   let buf = '';
   let handled = false;
   sock.on('data', async chunk => {

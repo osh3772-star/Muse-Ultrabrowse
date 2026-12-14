@@ -22,6 +22,9 @@ ub_resend_decision() {
   local class="$1" rc="$2" errf="$3"
   if [ "$rc" -eq 0 ]; then echo "done"; return; fi
   if [ "$rc" -eq 124 ]; then echo "no-retry:timeout"; return; fi
+  # A local setup failure (no browser binary, browser died at start) is
+  # not a delivery problem: resending only repeats the same failure.
+  if grep -q 'UB_SETUP' "$errf" 2>/dev/null; then echo "no-retry:setup"; return; fi
   if grep -qiE 'outcome_unknown|response-lost' "$errf" 2>/dev/null; then
     if [ "$class" = "readonly" ]; then echo "retry:readonly_lost"; else echo "no-retry:outcome_unknown"; fi
     return

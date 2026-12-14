@@ -27,6 +27,7 @@ cleanup() {
   "$T/run.sh" stop >/dev/null 2>&1 || true
   fuser -k "$PORT/tcp" 2>/dev/null || true
   pkill -f "^bash $T/idle-stop.sh" 2>/dev/null || true
+  pkill -f "^bash $T/stubtree/idle-stop.sh" 2>/dev/null || true
   rm -rf "$T"
 }
 trap cleanup EXIT
@@ -115,6 +116,10 @@ mv "$T/html2text.py.bak" "$T/html2text.py"
 
 # --- F-RATE (2026-11-29): throttle is its own verdict + Retry-After + window ---
 check "F-RATE throttle page is F-RATE in L0" 'code=F-RATE' "$(l0 throttle)"
+# The throttle page leaves a 15s window on 127.0.0.1; since 2026-12 a
+# window longer than the wait cap refuses further fetches, so clear it
+# before the next checks (the refusal has its own checks below).
+python3 "$T/ratewin.py" ok 127.0.0.1
 RLOUT=$(l0 ratelimit)
 check "F-RATE 429 with short Retry-After retries to ok" 'status=ok' "$RLOUT"
 check "F-RATE retry is reported" 'rate_retry=1' "$RLOUT"
@@ -127,6 +132,40 @@ case "$RW" in ''|*[!0-9]*) RW=0 ;; esac
 check "ratewin note leaves a live window" 'live' "$([ "$RW" -gt 0 ] && echo live || echo dead)"
 python3 "$T/ratewin.py" ok ratetest.example
 check "ratewin ok clears the window" '0' "$(python3 "$T/ratewin.py" check ratetest.example)"
+
+# --- 2026-12 fixes: charset, non-text bodies, error statuses, rate window ---
+check "L0 EUC-KR (header charset) decodes" '한국어 문서 본문입니다' "$(cd "$T" && env -u HTTPS_PROXY -u https_proxy ./fetch.sh "http://127.0.0.1:$PORT/euckr" 2>/dev/null)"
+check "L0 EUC-KR (meta charset only) decodes" '메타 선언 문서입니다' "$(cd "$T" && env -u HTTPS_PROXY -u https_proxy ./fetch.sh "http://127.0.0.1:$PORT/eucmeta" 2>/dev/null)"
+check "L0 UTF-16 with BOM decodes" 'UTF-16 문서입니다' "$(cd "$T" && env -u HTTPS_PROXY -u https_proxy ./fetch.sh "http://127.0.0.1:$PORT/utf16" 2>/dev/null)"
+check "L0 decoding works under a C locale" '한국어 문서 본문입니다' "$(cd "$T" && env -u HTTPS_PROXY -u https_proxy LC_ALL=C PYTHONUTF8=0 PYTHONCOERCECLOCALE=0 ./fetch.sh "http://127.0.0.1:$PORT/euckr" 2>/dev/null)"
+check "L0 PDF is F-TYPE, not ok" 'code=F-TYPE' "$(l0 doc.pdf)"
+check "L0 F-TYPE names the type" 'ctype=application/pdf' "$(l0 doc.pdf)"
+check "L0 untyped PDF bytes are F-TYPE" 'ctype=application/pdf' "$(l0 notype)"
+check "L0 JSON stays raw text" '"tag": "<b>x</b>"' "$(cd "$T" && env -u HTTPS_PROXY -u https_proxy ./fetch.sh "http://127.0.0.1:$PORT/data.json" 2>/dev/null)"
+check "L0 HTTP 404 is F-HTTP, not F-NET" 'code=F-HTTP' "$(l0 gone404)"
+check "L0 HTTP 500 is F-HTTP" 'http=500' "$(l0 e500)"
+(cd "$T" && rm -f route-cache.json)
+COUT=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 60 ./chain.sh read "http://127.0.0.1:$PORT/gone404" 2>/dev/null); CRC=$?
+check "chain 404 stops at L0 (no L1, no L2 handoff)" 'path=L0:F-HTTP' "$COUT"
+check "chain 404 says next_action=none" 'next_action=none http=404' "$COUT"
+check "chain 404 exits 1" 'rc=1' "rc=$CRC"
+check "chain 404 is not cached for the domain" 'l0=- l1=-' "$(cd "$T" && python3 routecache.py get 127.0.0.1)"
+COUT=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 60 ./chain.sh read "http://127.0.0.1:$PORT/doc.pdf" 2>/dev/null)
+check "chain PDF points to pdf.sh" 'next_action=pdf.sh ctype=application/pdf' "$COUT"
+python3 "$T/ratewin.py" note 127.0.0.1 60000
+RWOUT=$(l0 public)
+check "L0 long rate window refuses without sending" 'not_sent=1' "$RWOUT"
+check "L0 long rate window is F-RATE" 'code=F-RATE' "$RWOUT"
+RW=$(python3 "$T/ratewin.py" check 127.0.0.1); case "$RW" in ''|*[!0-9]*) RW=0 ;; esac
+check "L0 refusal keeps the window" 'live' "$([ "$RW" -gt 0 ] && echo live || echo dead)"
+COUT=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 60 ./chain.sh read "http://127.0.0.1:$PORT/public" 2>/dev/null)
+check "chain does not push a refused read into L1" 'path=L0:F-RATE(not_sent) ' "$COUT"
+check "chain says when to retry" 'next_action=retry_later rate_window_ms=' "$COUT"
+check "L0 UB_RATE_IGNORE_WINDOW=1 sends anyway" 'rate_window_ignored=1' "$(cd "$T" && env -u HTTPS_PROXY -u https_proxy UB_RATE_IGNORE_WINDOW=1 ./fetch.sh "http://127.0.0.1:$PORT/public" 2>/dev/null | grep '^%%CHAIN%%')"
+python3 "$T/ratewin.py" ok 127.0.0.1
+check "routecache never stores F-HTTP" 'l0=- l1=-' "$(cd "$T" && python3 routecache.py set f-http.example l0 F-HTTP && python3 routecache.py get f-http.example)"
+printf 'cdp-daemon: Error: UB_SETUP chrome exited before devtools came up\n' > "$T/setup.err"
+check "resend policy does not resend a setup failure" 'no-retry:setup' "$(. "$T/resend-policy.sh"; ub_resend_decision readonly 1 "$T/setup.err")"
 
 # --- argument guards (2026-12-03, P-69/P-71/P-72): unknown options,
 # extra arguments and missing values are refused with exit 2 BEFORE
@@ -175,8 +214,9 @@ BOUT=$(cd "$T" && ./batch.sh "$T/steps-bad.txt" 2>/dev/null); BRC=$?
 check "guard batch counts every broken step as failed" 'steps=5 ok=0 fail=5' "$BOUT"
 check "guard batch with failed steps exits 1" 'rc=1' "rc=$BRC"
 
-# --- U2 (P-61): L0 already carried http=; its verdicts are unchanged ---
-check "U2 L0 404 stays F-NET with http=404" 'code=F-NET' "$(l0 gone404)"
+# --- U2 (P-61): L0 already carried http=. 2026-12: a 4xx/5xx is now
+# F-HTTP in L0 too (it read as F-NET, a network failure) ---
+check "U2 L0 404 is F-HTTP with http=404" 'code=F-HTTP' "$(l0 gone404)"
 check "U2 L0 404 line carries the status" 'http=404' "$(l0 gone404)"
 
 # --- resend policy (2026-11-29): not-delivered vs response-lost ---
@@ -215,7 +255,7 @@ check "vault-match missing meta exits 1 (safe direction)" 'rc=1' "rc=$VRC"
 
 # --- intake: a failed row's password is blanked too (2026-11-28) ---
 mkdir -p "$T/vault2" "$T/intake-test"
-cp "$HOME/workspace/agent-vault/vault.py" "$T/vault2/vault.py"
+cp "$SRC/../agent-vault/vault.py" "$T/vault2/vault.py"
 python3 "$T/vault2/vault.py" init >/dev/null 2>&1
 python3 - "$T" <<'EOF'
 import sys
@@ -324,6 +364,61 @@ check "doctor warns on an unparseable config.env" 'WARN  config-syntax' "$DOUT"
 check "doctor names the broken config line" 'line 3' "$DOUT"
 printf 'MUSE_ULTRA_HEADLESS=1\nMUSE_ULTRA_PROXY=\n' > "$T/config.env"
 
+# --- 2026-12 fixes that need the daemon but no browser ---
+# idle-stop: a TERM (what arm_idle sends on every call) must end its sleep.
+(cd "$T" && { IDLE_STOP_SEC=7391 nohup ./idle-stop.sh >/dev/null 2>&1 & echo $! > "$T/idle.pid"; })
+for i in $(seq 1 30); do pgrep -f '^sleep 7391$' >/dev/null && break; sleep 0.1; done
+kill "$(cat "$T/idle.pid")" 2>/dev/null
+for i in $(seq 1 30); do pgrep -f '^sleep 7391$' >/dev/null || break; sleep 0.1; done
+check "idle-stop TERM leaves no orphaned sleep" 'none' "$(pgrep -f '^sleep 7391$' >/dev/null && echo orphan || echo none)"
+pkill -f '^sleep 7391$' 2>/dev/null || true
+# --fp/--lean: a URL with & must reach the generated script intact.
+SB="$T/stubtree"; mkdir -p "$SB"; cp "$T"/*.sh "$T"/*.py "$T"/*.mjs "$T/config.env" "$SB/"
+printf '%s\n' "import { readFileSync, writeFileSync } from 'node:fs';" \
+  "if (process.argv.length > 2) process.exit(0);" \
+  "writeFileSync(new URL('./captured.js', import.meta.url), readFileSync(0, 'utf8'));" \
+  "process.exit(1);" > "$SB/cdp-client.mjs"
+for FL in --fp --lean; do
+  rm -f "$SB/captured.js"
+  (cd "$SB" && env -u HTTPS_PROXY -u https_proxy MUSE_ULTRA_STATE_DIR="$T/stub-state" timeout 30 ./run.sh read $FL "http://127.0.0.1:$PORT/s?a=1&b=2" >/dev/null 2>&1)
+  check "run.sh read $FL keeps & in the URL" 's?a=1&b=2"' "$(cat "$SB/captured.js" 2>/dev/null)"
+done
+# Missing browser: F-SETUP at once, not F-NET after ~40s.
+printf '#!/usr/bin/env bash\necho "no Chromium binary found. Tried: (test)" >&2\nexit 1\n' > "$T/nochrome.sh"; chmod +x "$T/nochrome.sh"
+S0=$(date +%s)
+SOUT=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy MUSE_ULTRA_STATE_DIR="$T/setup-state" CHROME_PATH="$T/nochrome.sh" timeout 90 ./run.sh read "http://127.0.0.1:$PORT/public" 2>/dev/null | grep '^%%CHAIN%%')
+S1=$(date +%s)
+check "missing browser is F-SETUP" 'code=F-SETUP' "$SOUT"
+check "missing browser names the reason" 'reason=no_chromium' "$SOUT"
+check "missing browser fails fast" 'fast' "$([ $((S1 - S0)) -lt 15 ] && echo fast || echo "slow $((S1 - S0))s")"
+check "missing browser is not resent" 'clean' "$(case "$SOUT" in *resent=1*) echo resent ;; *) echo clean ;; esac)"
+(cd "$T" && MUSE_ULTRA_STATE_DIR="$T/setup-state" ./run.sh stop >/dev/null 2>&1)
+# A daemon stuck in a synchronous loop: stop must still end it.
+FZ="$T/freeze-state"
+(cd "$T" && echo 'while (true) {}' | MUSE_ULTRA_STATE_DIR="$FZ" timeout 5 node cdp-client.mjs >/dev/null 2>&1)
+FPID=$(cat "$FZ/cdp-daemon.pid" 2>/dev/null); case "$FPID" in ''|*[!0-9]*) FPID=0 ;; esac
+(cd "$T" && MUSE_ULTRA_STATE_DIR="$FZ" ./run.sh stop >/dev/null 2>&1); FRC=$?
+check "frozen daemon test started a daemon" 'started' "$([ "$FPID" -gt 1 ] && echo started || echo none)"
+# (cmdline, not kill -0: a killed daemon can linger as a zombie until init reaps it)
+check "stop ends a frozen daemon" 'gone' "$([ "$FPID" -gt 1 ] && tr '\0' ' ' < "/proc/$FPID/cmdline" 2>/dev/null | grep -q cdp-daemon && echo alive || echo gone)"
+check "stop of a frozen daemon exits 0" 'rc=0' "rc=$FRC"
+check "stop removes the frozen daemon's socket" 'nosock' "$([ -S "$FZ/cdp-daemon.sock" ] && echo sock || echo nosock)"
+[ "$FPID" -gt 1 ] && kill -9 "$FPID" 2>/dev/null
+# API body: bytes, not characters; oversized is 413.
+APIPORT2=18778; AS="$T/api-state"; mkdir -p "$AS"
+fuser -k "$APIPORT2/tcp" 2>/dev/null || true
+(cd "$T" && MUSE_ULTRA_STATE_DIR="$AS" ./run.sh api --gen-key >/dev/null 2>&1)
+AKEY=$(cat "$AS/api-key" 2>/dev/null)
+(cd "$T" && env -u HTTPS_PROXY -u https_proxy MUSE_ULTRA_STATE_DIR="$AS" UB_API_PORT=$APIPORT2 node api-server.mjs >/dev/null 2>&1 & echo $! > "$T/api2.pid")
+for i in $(seq 1 20); do curl -s -o /dev/null "http://127.0.0.1:$APIPORT2/v1/status" && break || sleep 0.5; done
+python3 -c 'import json,sys; s="가"*60000; code="const s=\""+s+"\"; console.log(\"len=\"+s.length+\" bad=\"+s.includes(\"\\uFFFD\"));"; sys.stdout.write(json.dumps({"script": code}, ensure_ascii=False))' > "$T/ko.json"
+check "api keeps multi-byte text intact across chunks" 'len=60000 bad=false' "$(curl -s -X POST -H "X-API-Key: $AKEY" -H 'content-type: application/json' --data-binary @"$T/ko.json" "http://127.0.0.1:$APIPORT2/v1/run")"
+head -c 600000 /dev/zero | tr '\0' 'a' > "$T/big.txt"
+check "api oversized body is 413" '413 F-API-SIZE' "$(curl -s -o "$T/big.out" -w '%{http_code} ' -X POST -H "X-API-Key: $AKEY" -H 'content-type: application/json' --data-binary @"$T/big.txt" "http://127.0.0.1:$APIPORT2/v1/read"; grep -o 'F-API-SIZE' "$T/big.out")"
+kill "$(cat "$T/api2.pid")" 2>/dev/null || true
+fuser -k "$APIPORT2/tcp" 2>/dev/null || true
+(cd "$T" && MUSE_ULTRA_STATE_DIR="$AS" ./run.sh stop >/dev/null 2>&1)
+
 # --- L1 (run.sh + daemon) ---
 if [ "${UB_TEST_SKIP_L1:-}" != "1" ]; then
   check "001 L1 long doc stays ok"        'status=ok'   "$(l1 longdoc)"
@@ -378,7 +473,7 @@ EOF
 
   # --- vault-login mock flows (fake vault, local pages only) ---
   mkdir -p "$T/vault"
-  cp "$HOME/workspace/agent-vault/vault.py" "$T/vault/vault.py"
+  cp "$SRC/../agent-vault/vault.py" "$T/vault/vault.py"
   python3 "$T/vault/vault.py" init >/dev/null 2>&1
   printf '%s' '{"username":"tester","password":"pw-1234"}' | python3 "$T/vault/vault.py" store localtest --purpose '로컬 테스트용 가짜 항목' >/dev/null 2>&1
   VOUT=$(node "$T/vault-login.mjs" "http://127.0.0.1:$PORT/vaultlogin" localtest --site example.com 2>/dev/null); VRC=$?

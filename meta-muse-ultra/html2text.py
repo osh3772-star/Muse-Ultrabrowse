@@ -22,8 +22,75 @@ class TextExtract(HTMLParser):
         if self.skip_depth == 0:
             self.parts.append(data)
 
+# Decoding (2026-12 fix): the input is read as BYTES and decoded the way a
+# browser would: BOM first, then the charset fetch.sh passes from the
+# Content-Type header (--charset), then a <meta charset> in the first 4 KB,
+# then UTF-8. Before this the bytes went through sys.stdin.read() with the
+# locale codec: EUC-KR/Latin-1 pages came out as mojibake (or raised and
+# became F-DETECT under a strict UTF-8 locale) and UTF-16 pages as garbage.
+# --raw: the body is not HTML (text/plain, JSON, CSV, XML): decode only.
+import codecs
+
+# WHATWG label mapping for the labels that matter in practice: browsers
+# decode these labels with the superset codec.
+ALIASES = {
+    "euc-kr": "cp949", "ks_c_5601-1987": "cp949", "ksc5601": "cp949", "korean": "cp949",
+    "iso-8859-1": "cp1252", "latin1": "cp1252", "latin-1": "cp1252", "us-ascii": "cp1252",
+    "ascii": "cp1252", "gb2312": "gb18030", "gbk": "gb18030", "shift_jis": "cp932",
+    "sjis": "cp932", "x-sjis": "cp932", "windows-31j": "cp932",
+}
+BOMS = [
+    (codecs.BOM_UTF8, "utf-8"),
+    (codecs.BOM_UTF32_LE, "utf-32-le"), (codecs.BOM_UTF32_BE, "utf-32-be"),
+    (codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be"),
+]
+META_RE = re.compile(rb"""<meta[^>]+charset\s*=\s*["']?\s*([A-Za-z0-9_.:-]+)""", re.I)
+
+
+def norm_codec(label):
+    if not label:
+        return None
+    label = label.strip().strip("\"'").lower()
+    label = ALIASES.get(label, label)
+    try:
+        return codecs.lookup(label).name
+    except LookupError:
+        return None
+
+
+def decode(data, header_charset):
+    for bom, enc in BOMS:
+        if data.startswith(bom):
+            return data[len(bom):].decode(enc, errors="replace")
+    enc = norm_codec(header_charset)
+    if not enc:
+        m = META_RE.search(data[:4096])
+        enc = norm_codec(m.group(1).decode("ascii", "replace")) if m else None
+        # a page that says utf-16 in a meta tag but has no BOM is ASCII-compatible
+        if enc and enc.startswith("utf-16"):
+            enc = "utf-8"
+    if enc:
+        return data.decode(enc, errors="replace")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("utf-8", errors="replace")
+
+
 def main():
-    html = sys.stdin.read()
+    args = sys.argv[1:]
+    charset, raw = None, False
+    while args:
+        a = args.pop(0)
+        if a == "--charset" and args:
+            charset = args.pop(0)
+        elif a == "--raw":
+            raw = True
+    html = decode(sys.stdin.buffer.read(), charset)
+    if raw:
+        text = html.replace("\r\n", "\n").strip()
+        sys.stdout.buffer.write(text.encode("utf-8"))
+        return
     p = TextExtract()
     try:
         p.feed(html)
@@ -34,7 +101,7 @@ def main():
     text = re.sub(r"\n\s*\n+", "\n\n", text)
     lines = [ln.strip() for ln in text.splitlines()]
     text = "\n".join(ln for ln in lines if ln)
-    sys.stdout.write(text)
+    sys.stdout.buffer.write(text.encode("utf-8"))
 
 if __name__ == "__main__":
     main()

@@ -32,7 +32,9 @@ LOCK = CACHE + ".lock"
 TTL = {"ok": 7 * 24 * 3600, "F-IP": 7 * 24 * 3600, "F-BOT": 7 * 24 * 3600,
        "F-AUTH": 24 * 3600, "F-NET": 60, "F-TIMEOUT": 120}
 TTL_DEFAULT = 300
-NO_STORE = {"F-EMPTY"}
+# F-HTTP / F-TYPE describe one URL, F-SETUP this machine, F-RATE a
+# window ratewin.py already carries: none is a fact about the domain's route.
+NO_STORE = {"F-EMPTY", "F-HTTP", "F-TYPE", "F-SETUP", "F-RATE"}
 DISABLED = os.environ.get("UB_ROUTECACHE") == "0"
 
 def ttl_of(value):

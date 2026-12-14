@@ -83,6 +83,9 @@ function runChild(argv, { input = null, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
     let out = '', err = '', timedOut = false;
     const child = spawn(argv[0], argv.slice(1), { cwd: HERE, env: process.env });
     const timer = setTimeout(() => { timedOut = true; try { child.kill('SIGKILL'); } catch {} }, timeoutMs);
+    // whole characters only: `out += d` split multi-byte text at chunk edges
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
     child.stdout.on('data', d => { out += d; });
     child.stderr.on('data', d => { err += d; });
     child.on('error', e => { clearTimeout(timer); resolve({ code: -1, out, err: String(e), ms: Date.now() - t0, timedOut }); });
@@ -201,12 +204,32 @@ const server = createServer((req, res) => {
   const postMatch = path.match(/^\/v1\/(read|open|check|run)$/);
   if (req.method === 'POST' && postMatch) {
     const kind = postMatch[1];
-    let body = '';
+    // Body as raw bytes (2026-12 fix). `body += d` decoded every chunk on
+    // its own, so a multi-byte character split across two chunks became
+    // U+FFFD (measured: a 180 KB Korean script came back corrupted), and the
+    // size check counted characters, not bytes. An oversized body now gets
+    // a 413 instead of a bare connection reset.
+    const chunks = [];
+    let size = 0;
+    let tooBig = Number(req.headers['content-length'] || 0) > MAX_BODY;
+    const refuse = () => done(413, { ok: false, code: 'F-API-SIZE', detail: `body over ${MAX_BODY} bytes` }, 'F-API-SIZE');
     req.on('data', d => {
-      body += d;
-      if (body.length > MAX_BODY) { req.destroy(); }
+      size += d.length;
+      if (size > MAX_BODY) tooBig = true;
+      if (!tooBig) { chunks.push(d); return; }
+      chunks.length = 0;
+      // Drain a moderately oversized body so the client reads the 413;
+      // past 8x the limit stop reading and close after answering.
+      if (size > 8 * MAX_BODY && !res.headersSent) {
+        res.setHeader('connection', 'close');
+        refuse();
+        req.pause();
+        res.on('finish', () => req.destroy());
+      }
     });
     req.on('end', async () => {
+      if (tooBig) { if (!res.headersSent) refuse(); return; }
+      const body = Buffer.concat(chunks).toString('utf8');
       let payload;
       try { payload = JSON.parse(body || '{}'); } catch { return done(400, { ok: false, code: 'F-API-JSON', detail: 'body must be JSON' }, 'F-API-JSON'); }
       const bad = validate(kind, payload);

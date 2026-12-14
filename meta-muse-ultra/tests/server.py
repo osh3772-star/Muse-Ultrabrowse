@@ -78,6 +78,19 @@ PAGES = {
    "<label id=\"lab\"><input type=\"checkbox\" id=\"cbl\">wrapped</label>"
    "</body></html>"),
 }
+# Raw-bytes routes (2026-12 fixes): charset decoding, non-text bodies and
+# error statuses. Each is (status, content-type or None, body bytes).
+import codecs, json
+KO = "한국어 문서 본문입니다. " * 20
+RAW = {
+ "/euckr": (200, "text/html; charset=EUC-KR", ("<html><body><p>" + KO + "</p></body></html>").encode("euc-kr")),
+ "/eucmeta": (200, "text/html", ('<html><head><meta charset="euc-kr"><title>m</title></head><body><p>메타 선언 문서입니다. ' + KO + "</p></body></html>").encode("euc-kr")),
+ "/utf16": (200, "text/html", codecs.BOM_UTF16_LE + ("<html><body><p>UTF-16 문서입니다. " + KO + "</p></body></html>").encode("utf-16-le")),
+ "/doc.pdf": (200, "application/pdf", b"%PDF-1.4\n" + b"\x00\x01\xffbinary-stream " * 40),
+ "/notype": (200, None, b"%PDF-1.4\n" + b"\x00\x01\xffbinary-stream " * 40),
+ "/data.json": (200, "application/json; charset=utf-8", json.dumps({"tag": "<b>x</b>", "note": "JSON 본문 " * 30}, ensure_ascii=False).encode("utf-8")),
+ "/e500": (500, "text/html; charset=utf-8", b"<html><body><h1>Internal error</h1></body></html>"),
+}
 HITS = {}
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -96,6 +109,12 @@ class H(http.server.BaseHTTPRequestHandler):
             code, body = 200, f'<html><head><title>Docs</title></head><body><p>{PUB}</p></body></html>'
             b = body.encode()
             self.send_response(code); self.send_header("Content-Type","text/html; charset=utf-8"); self.send_header("Content-Length",str(len(b))); self.end_headers()
+            self.wfile.write(b); return
+        if self.path in RAW:
+            code, ctype, b = RAW[self.path]
+            self.send_response(code)
+            if ctype: self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(b))); self.end_headers()
             self.wfile.write(b); return
         code, body = PAGES.get(self.path, (404, "<html><body>not found</body></html>"))
         b = body.encode()

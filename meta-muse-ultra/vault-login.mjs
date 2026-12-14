@@ -853,6 +853,7 @@ try {
 const sock = await tryConnect();
 const exitCode = await new Promise((resolvePromise, reject) => {
   let buf = '';
+  sock.setEncoding('utf8'); // whole characters only (see cdp-daemon.mjs socket server)
   sock.on('data', chunk => {
     buf += chunk;
     let nl;

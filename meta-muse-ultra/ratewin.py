@@ -5,9 +5,10 @@ EWMA learning — pacing state, not a verdict source).
 
 When a lane classifies a response F-RATE it notes a window for the host:
 until <now + window>. Later L0 fetches check the window first — a short
-remaining wait is slept off (rate_cooldown), a long one is reported in
-the verdict line but the request still runs (the caller decides). A
-successful fetch clears the window.
+remaining wait is slept off (rate_cooldown), a long one makes fetch.sh
+refuse with F-RATE without sending (rate_window_ms=<left> not_sent=1;
+UB_RATE_IGNORE_WINDOW=1 sends anyway). A successful fetch clears the
+window.
 
 Store: .chain-state/rate-window.json next to the other chain state,
 0600, flock-guarded; a corrupt file is moved aside, never trusted.

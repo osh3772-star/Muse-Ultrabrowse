@@ -8,7 +8,7 @@
 // the strings run.sh's retry greps for ("daemon.sock" / "ECONNREFUSED").
 import { connect } from 'node:net';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, openSync, statSync, rmSync, utimesSync } from 'node:fs';
+import { existsSync, mkdirSync, openSync, statSync, rmSync, utimesSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 
@@ -17,6 +17,82 @@ const SOCK = join(STATE_DIR, 'cdp-daemon.sock');
 const HERE = new URL('.', import.meta.url).pathname;
 const DAEMON = join(HERE, 'cdp-daemon.mjs');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const PIDFILE = join(STATE_DIR, 'cdp-daemon.pid');
+const PROFILE = process.env.MUSE_ULTRA_PROFILE || join(HERE, 'profile');
+
+// --stop helpers. A daemon whose event loop is stuck (a client script in
+// an endless synchronous loop) never reads the stop message and ignores
+// SIGTERM (its SIGTERM handler runs on the same loop), so --stop used to
+// exit 0 after 3s with the daemon still running. Now: polite stop first,
+// then signals to the pid in the pid file, but only after /proc confirms
+// that pid is still a cdp-daemon.mjs process (a recycled pid is left alone).
+function cmdlineOf(pid) {
+  try { return readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0'); } catch { return null; }
+}
+function daemonPid() {
+  let pid;
+  try { pid = Number(readFileSync(PIDFILE, 'utf8').trim()); } catch { return 0; }
+  if (!Number.isInteger(pid) || pid <= 1) return 0;
+  const cmd = cmdlineOf(pid);
+  if (!cmd || !cmd.some(a => a.endsWith('cdp-daemon.mjs'))) return 0;
+  return pid;
+}
+function alive(pid) {
+  try { process.kill(pid, 0); } catch (e) { return e.code === 'EPERM'; }
+  const cmd = cmdlineOf(pid);
+  return !!(cmd && cmd.some(a => a.endsWith('cdp-daemon.mjs')));
+}
+async function waitGone(pid, ms) {
+  for (let t = 0; t < ms; t += 100) { if (!alive(pid)) return true; await sleep(100); }
+  return !alive(pid);
+}
+function killProfileChrome() {
+  // Chrome launched for THIS profile only (matched by its exact
+  // --user-data-dir argument); a SIGKILLed daemon cannot do this itself.
+  const want = `--user-data-dir=${PROFILE}`;
+  let n = 0;
+  for (const d of readdirSync('/proc')) {
+    if (!/^\d+$/.test(d)) continue;
+    const cmd = cmdlineOf(d);
+    if (cmd && cmd.includes(want)) { try { process.kill(Number(d), 'SIGKILL'); n++; } catch {} }
+  }
+  return n;
+}
+async function politeStop() {
+  if (!existsSync(SOCK)) return false;
+  const s = await tryConnect().catch(() => null);
+  if (!s) return false;
+  return new Promise(res => {
+    const t = setTimeout(() => { s.destroy(); res(false); }, 3000);
+    s.on('data', () => {});
+    s.on('error', () => {});
+    s.on('close', () => { clearTimeout(t); res(true); });
+    s.write(JSON.stringify({ type: 'stop' }) + '\n');
+  });
+}
+async function stopDaemon() {
+  const pid = daemonPid();
+  const replied = await politeStop();
+  if (!pid) {
+    // No live daemon on record: nothing left but a possibly stale socket.
+    if (!replied) { try { rmSync(SOCK, { force: true }); } catch {} }
+    return 0;
+  }
+  if (await waitGone(pid, replied ? 2500 : 500)) return 0;
+  try { process.kill(pid, 'SIGTERM'); } catch {}
+  if (!(await waitGone(pid, 1000))) {
+    try { process.kill(pid, 'SIGKILL'); } catch {}
+    await waitGone(pid, 2000);
+  }
+  if (alive(pid)) {
+    console.error(`cdp-client: --stop failed, daemon pid ${pid} is still running`);
+    return 1;
+  }
+  const chromes = killProfileChrome();
+  try { rmSync(SOCK, { force: true }); rmSync(PIDFILE, { force: true }); } catch {}
+  console.error(`cdp-client: daemon pid ${pid} did not stop on request; killed it` + (chromes ? ` and ${chromes} chrome process(es)` : ''));
+  return 0;
+}
 
 function tryConnect() {
   return new Promise((res, rej) => {
@@ -108,6 +184,7 @@ async function sendAndStream(msg) {
       }
       reject(err);
     };
+    sock.setEncoding('utf8'); // whole characters only (see cdp-daemon.mjs socket server)
     sock.on('data', chunk => {
       buf += chunk;
       let nl;
@@ -129,13 +206,7 @@ async function sendAndStream(msg) {
 const mode = process.argv[2] || '';
 try {
   if (mode === '--stop') {
-    if (!existsSync(SOCK)) { process.exit(0); }
-    const s = await tryConnect().catch(() => null);
-    if (!s) process.exit(0);
-    s.write(JSON.stringify({ type: 'stop' }) + '\n');
-    s.on('data', () => {});
-    s.on('close', () => process.exit(0));
-    setTimeout(() => process.exit(0), 3000).unref();
+    process.exit(await stopDaemon());
   } else if (mode === '--status') {
     if (!existsSync(SOCK)) { console.log(JSON.stringify({ daemon: 'down' })); process.exit(0); }
     await ensureDaemon().catch(() => {});

@@ -66,15 +66,26 @@ fin() { # lane status code path exitcode
   # Exit 1 with F-DETECT: our own detector failed; that is a hard local
   # failure (next_action=none), never a handoff and never cached.
   if [ "$5" = "3" ]; then
-    echo "%%CHAIN%% final lane=$1 status=$2 code=$3 path=$4 elapsed_s=$(elapsed) next_action=L2 handoff_completed=false"
+    echo "%%CHAIN%% final lane=$1 status=$2 code=$3 path=$4 elapsed_s=$(elapsed) next_action=L2${FINAL_EXTRA:-} handoff_completed=false"
   elif [ "$5" = "5" ]; then
     echo "%%CHAIN%% final lane=$1 status=$2 code=$3 path=$4 elapsed_s=$(elapsed) next_action=vault-login vault=$VAULT_ENTRY handoff_completed=false"
-  elif [ "$3" = "F-DETECT" ]; then
-    echo "%%CHAIN%% final lane=$1 status=$2 code=$3 path=$4 elapsed_s=$(elapsed) next_action=none handoff_completed=false"
+  elif [ "$3" = "F-DETECT" ] || [ "$5" = "1" ]; then
+    echo "%%CHAIN%% final lane=$1 status=$2 code=$3 path=$4 elapsed_s=$(elapsed) next_action=${NEXT_ACTION:-none}${FINAL_EXTRA:-} handoff_completed=false"
   else
     echo "%%CHAIN%% final lane=$1 status=$2 code=$3 path=$4 elapsed_s=$(elapsed)"
   fi
   exit "$5"
+}
+# Terminal answers (2026-12 fix). F-HTTP 404/410 means the URL does not
+# exist: no other lane or an L2 handoff can change that, so the chain stops
+# with exit 1 / next_action=none. F-TYPE means the body is not a page (the
+# ctype= field names it; a PDF goes to pdf.sh). F-SETUP means L1 could not
+# start its browser here: a local problem, reported as such. None of the
+# three is cached — they are facts about one URL or about this machine,
+# not about the domain's route.
+terminal_http() { # file -> 0 when the lane's http= is 404 or 410
+  case "$(field "$1" http)" in 404|410) return 0 ;; esac
+  return 1
 }
 # Overall budget (MUSE-009, proportional form): per-lane timeouts already
 # bound a normal run (L0 20s + L1 60s + one in-lane retry) well under the
@@ -94,6 +105,14 @@ if [ "$MODE" = "open" ]; then
   if [ "$CODE" = "F-DETECT" ]; then
     fin L1 fail F-DETECT "L1:F-DETECT" 1
   fi
+  if [ "$CODE" = "F-HTTP" ] && terminal_http "$T1"; then
+    FINAL_EXTRA=" http=$(field "$T1" http)"
+    fin L1 fail F-HTTP "L1:F-HTTP" 1
+  fi
+  if [ "$CODE" = "F-SETUP" ]; then
+    FINAL_EXTRA=" setup=$(field "$T1" reason)"
+    fin L1 fail F-SETUP "L1:F-SETUP" 3
+  fi
   if [ "$CODE" = "F-AUTH" ] && [ -n "$VAULT_ENTRY" ]; then
     if try_auto_login; then
       "$HERE/run.sh" open "$URL" > "$T1" 2>/dev/null
@@ -109,7 +128,7 @@ if [ "$MODE" = "open" ]; then
   fi
   # F-RATE is transient (a window, not a property of the domain): the
   # ratewin store carries it, routecache must not.
-  [ "${CODE:-}" != "F-RATE" ] && setcache l1 "${CODE:-F-NET}"
+  case "${CODE:-}" in F-RATE|F-HTTP) ;; *) setcache l1 "${CODE:-F-NET}" ;; esac
   fin L1 fail "${CODE:-F-NET}" "L1:${CODE:-F-NET}" 3
 fi
 
@@ -128,7 +147,27 @@ else
   # F-DETECT is our own detector failing, not a property of the domain:
   # never cache it (it would poison the route for a healthy detector).
   # F-RATE is likewise transient — ratewin.py carries the window instead.
-  [ "${CODE:-}" != "F-DETECT" ] && [ "${CODE:-}" != "F-RATE" ] && setcache l0 "${CODE:-F-NET}"
+  if [ "${CODE:-}" = "F-HTTP" ] && terminal_http "$T0"; then
+    FINAL_EXTRA=" http=$(field "$T0" http)"
+    fin L0 fail F-HTTP "L0:F-HTTP" 1
+  fi
+  # L0 refused because the host's rate window is still open (nothing was
+  # sent): going on to L1 would send the request anyway, from a heavier
+  # lane. Stop and say when to come back.
+  if [ "${CODE:-}" = "F-RATE" ] && [ "$(field "$T0" not_sent)" = "1" ]; then
+    FINAL_EXTRA=" rate_window_ms=$(field "$T0" rate_window_ms)"
+    NEXT_ACTION=retry_later
+    fin L0 fail F-RATE "L0:F-RATE(not_sent)" 1
+  fi
+  if [ "${CODE:-}" = "F-TYPE" ]; then
+    CT=$(field "$T0" ctype)
+    FINAL_EXTRA=" ctype=$CT"
+    [ "$CT" = "application/pdf" ] && NEXT_ACTION=pdf.sh
+    fin L0 fail F-TYPE "L0:F-TYPE" 1
+  fi
+  # F-HTTP (other statuses) is an answer about one URL, not the domain:
+  # L1 still gets its try, but the route cache must not learn it.
+  case "${CODE:-}" in F-DETECT|F-RATE|F-HTTP) ;; *) setcache l0 "${CODE:-F-NET}" ;; esac
   PATHREC="L0:${CODE:-F-NET}"
 fi
 
@@ -150,6 +189,14 @@ fi
 if [ "$CODE" = "F-DETECT" ]; then
   fin L1 fail F-DETECT "$PATHREC>L1:F-DETECT" 1
 fi
+if [ "$CODE" = "F-HTTP" ] && terminal_http "$T1"; then
+  FINAL_EXTRA=" http=$(field "$T1" http)"
+  fin L1 fail F-HTTP "$PATHREC>L1:F-HTTP" 1
+fi
+if [ "$CODE" = "F-SETUP" ]; then
+  FINAL_EXTRA=" setup=$(field "$T1" reason)"
+  fin L1 fail F-SETUP "$PATHREC>L1:F-SETUP" 3
+fi
 if [ "$CODE" = "F-AUTH" ] && [ -n "$VAULT_ENTRY" ]; then
   if try_auto_login; then
     "$HERE/run.sh" read "$URL" > "$T1" 2>/dev/null
@@ -163,5 +210,5 @@ if [ "$CODE" = "F-AUTH" ] && [ -n "$VAULT_ENTRY" ]; then
   setcache l1 F-AUTH
   fin L1 fail F-AUTH "$PATHREC>L1:F-AUTH" 5
 fi
-[ "${CODE:-}" != "F-RATE" ] && setcache l1 "${CODE:-F-NET}"
+case "${CODE:-}" in F-RATE|F-HTTP) ;; *) setcache l1 "${CODE:-F-NET}" ;; esac
 fin L1 fail "${CODE:-F-NET}" "$PATHREC>L1:${CODE:-F-NET}" 3

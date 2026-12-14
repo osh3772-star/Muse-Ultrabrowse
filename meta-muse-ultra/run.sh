@@ -107,8 +107,14 @@ case "${1:-}" in
          # (found 2026-11-26, doctor clean-install test). The relay stops
          # only via an explicit stop-relay.sh run.
          [ $# -gt 1 ] && usage_refuse "stop takes no arguments"
-         node "$HERE/cdp-client.mjs" --stop 2>/dev/null || true
-         rm -f "$STATE/watchdog.pid"; exit 0 ;;
+         # The client now escalates to signals when the daemon ignores the
+         # stop request, and exits non-zero only if the daemon survived —
+         # pass that on instead of always reporting success.
+         STOPRC=0; node "$HERE/cdp-client.mjs" --stop || STOPRC=$?
+         if [ -f "$STATE/watchdog.pid" ]; then
+           kill "$(cat "$STATE/watchdog.pid" 2>/dev/null)" 2>/dev/null || true
+         fi
+         rm -f "$STATE/watchdog.pid"; exit $STOPRC ;;
   status) [ $# -gt 1 ] && usage_refuse "status takes no arguments"
          exec node "$HERE/cdp-client.mjs" --status ;;
   warm)
@@ -141,7 +147,7 @@ esac
 START=$(date +%s.%N)
 elapsed() { awk -v s="$START" -v e="$(date +%s.%N)" 'BEGIN{printf "%.1f", e-s}'; }
 result_line() { # mode status code chars via
-  echo "%%CHAIN%% lane=L1 mode=$1 status=$2 code=$3 elapsed_s=$(elapsed) chars=$4 via=$5$RESEND_EXTRA$LANDED_EXTRA$HTTP_EXTRA"
+  echo "%%CHAIN%% lane=L1 mode=$1 status=$2 code=$3 elapsed_s=$(elapsed) chars=$4 via=$5$RESEND_EXTRA$LANDED_EXTRA$HTTP_EXTRA${SETUP_EXTRA:-}"
 }
 detect_code() { # file chars -> prints F-IP|F-BOT|F-DETECT|- based on block markers
   # Corroboration (2026-11-27 audit fix, MUSE-001): a keyword alone does not
@@ -201,6 +207,11 @@ run_client() { # script-file [class] -> runs the muse-ultra-browser client,
       RESEND_EXTRA=" outcome_unknown=1"
       ;;
   esac
+  if [ "$decision" = "no-retry:setup" ]; then
+    SETUP_FAIL=1
+    if grep -q 'no Chromium binary' "$errf" 2>/dev/null; then SETUP_EXTRA=" reason=no_chromium";
+    else SETUP_EXTRA=" reason=chrome_start"; fi
+  fi
   [ -s "$errf" ] && cat "$errf" >&2
   rm -f "$errf"
   return $rc
@@ -287,7 +298,7 @@ if [ "${1:-}" = "open" ] || [ "${1:-}" = "read" ]; then
   try { await p.cdp('Fetch.disable'); } catch (e) {}
 LEANEOF
 )
-    NAVBLOCK=${NAVBLOCK/__URLJSON__/$URLJSON}
+    NAVBLOCK=${NAVBLOCK/__URLJSON__/"$URLJSON"}
     if [ "$FP" = "1" ]; then
       # First-party variant: intercept every resource type the harness
       # accepts. Continue only requests whose host EXACTLY matches the
@@ -336,8 +347,8 @@ LEANEOF
   // dable/criteo hosts carded seconds after the read finished).
 FPEOF
 )
-      NAVBLOCK=${NAVBLOCK/__URLJSON__/$URLJSON}
-      NAVBLOCK=${NAVBLOCK/__HOSTSJSON__/$HOSTSJSON}
+      NAVBLOCK=${NAVBLOCK/__URLJSON__/"$URLJSON"}
+      NAVBLOCK=${NAVBLOCK/__HOSTSJSON__/"$HOSTSJSON"}
     fi
     # Lean extraction replaces the bridge snapshot: p.snapshot hangs after a
     # Fetch-paused navigation (the bridge's navigation bookkeeping never
@@ -453,7 +464,7 @@ EOF
     VIA=full
     [ "$LEAN" = "1" ] && VIA=lean
     CHARS=0; [ $RC -eq 0 ] && CHARS=$(wc -m < "$OUT")
-    if [ "$LEAN" != "1" ] && { [ $RC -ne 0 ] || [ "$CHARS" -lt 100 ]; }; then
+    if [ "$LEAN" != "1" ] && [ "${SETUP_FAIL:-0}" != "1" ] && { [ $RC -ne 0 ] || [ "$CHARS" -lt 100 ]; }; then
       # same-lane different attempt: viewport snapshot (giant pages time out on full_page)
       RC2=0; run_attempt 'await p.snapshot()' text || RC2=$?
       CHARS2=0; [ $RC2 -eq 0 ] && CHARS2=$(wc -m < "$OUT")
@@ -484,6 +495,7 @@ EOF
   if [ $RC -ne 0 ]; then
     if [ $RC -eq 124 ]; then CODE=F-TIMEOUT;
     elif grep -q 'invalid_selector:' "$RAW" 2>/dev/null; then CODE=F-SELECTOR;
+    elif [ "${SETUP_FAIL:-0}" = "1" ]; then CODE=F-SETUP;
     else CODE=F-NET; fi
     head -30 "$RAW" >&2
     result_line "$MODE" fail "$CODE" 0 "$VIA"

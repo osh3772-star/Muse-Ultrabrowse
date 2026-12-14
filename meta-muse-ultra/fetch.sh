@@ -4,6 +4,8 @@
 # Fetches via the VM egress proxy and extracts plain text with stdlib python.
 # Last stdout line is always the structured chain result:
 #   %%CHAIN%% lane=L0 mode=read status=ok|fail code=<F-*> elapsed_s=<n> chars=<n> http=<code>
+# F-HTTP = the server answered 4xx/5xx (other than 401/403/408/425/429);
+# F-TYPE = the body is not text (ctype=<mime> names it; PDFs: pdf.sh).
 # On failure the extracted text is NOT printed (diagnostics go to stderr).
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -75,8 +77,17 @@ if [ -n "$HOST" ]; then
     if [ "$REMAIN" -le "$RATE_WAIT_MS" ]; then
       sleep "$(awk -v m="$REMAIN" 'BEGIN{printf "%.3f", m/1000}')"
       EXTRA=" rate_cooldown=1 wait_ms=$REMAIN"
+    elif [ "${UB_RATE_IGNORE_WINDOW:-0}" = "1" ]; then
+      # Explicit opt-out: send anyway and say so on the verdict line.
+      EXTRA=" rate_window_ms=$REMAIN rate_window_ignored=1"
     else
-      EXTRA=" rate_window_ms=$REMAIN"
+      # The host asked us to wait longer than we are willing to sleep.
+      # Sending anyway hammered a throttled host, and the success then
+      # cleared the window (measured: Retry-After 120 -> next fetch went
+      # out at once and wiped the window). Refuse without a request; the
+      # window stays, and the caller sees how long is left.
+      EXTRA=" rate_window_ms=$REMAIN not_sent=1"
+      result fail F-RATE 0 000; exit 1
     fi
   fi
 fi
@@ -161,14 +172,57 @@ case "$HTTP" in
 esac
 case "$HTTP" in
   2*|3*) ;;
+  # F-HTTP: the server answered with an error status. That is an answer
+  # about this URL, not a network failure, so it no longer reads as F-NET
+  # (which sent a plain 404 through L1 and on to an L2 handoff).
+  [45][0-9][0-9]) result fail F-HTTP 0 "$HTTP"; exit 1 ;;
   *) result fail F-NET 0 "$HTTP"; exit 1 ;;
+esac
+
+# Content type and charset of the final response (the last header block
+# wins: -L repeats blocks across redirects). Non-text bodies (PDF, images,
+# archives, office files) used to be fed to the HTML extractor and came
+# back as "ok" binary garbage; they now get F-TYPE with the type named.
+CTYPE_LINE=$(python3 - "$HDRS" "$HTML" <<'PYEOF'
+import sys, re
+ctype = ""
+try:
+    for line in open(sys.argv[1], encoding="latin-1"):
+        m = re.match(r"(?i)content-type:\s*(.*?)\s*$", line)
+        if m: ctype = m.group(1)
+except OSError:
+    pass
+mime = re.sub(r"[^a-z0-9.+/-]", "", ctype.split(";")[0].strip().lower())[:80]
+m = re.search(r"(?i)charset\s*=\s*[\"']?([A-Za-z0-9_.:-]+)", ctype)
+charset = m.group(1) if m else ""
+if not mime:
+    try:
+        head = open(sys.argv[2], "rb").read(8)
+    except OSError:
+        head = b""
+    if head.startswith(b"%PDF-"):
+        mime = "application/pdf"
+print(mime or "-", charset or "-")
+PYEOF
+)
+CTYPE="${CTYPE_LINE%% *}"
+CHARSET="${CTYPE_LINE#* }"
+H2T_ARGS=()
+[ "$CHARSET" != "-" ] && H2T_ARGS+=(--charset "$CHARSET")
+case "$CTYPE" in
+  -|text/html|application/xhtml+xml) ;;
+  text/*|application/json|application/*+json|application/xml|application/*+xml|application/javascript|application/x-javascript|application/ecmascript)
+    H2T_ARGS+=(--raw) ;;
+  *)
+    EXTRA="$EXTRA ctype=$CTYPE"
+    result fail F-TYPE 0 "$HTTP"; exit 1 ;;
 esac
 
 # Detector failure is F-DETECT, never a verdict about the page
 # (2026-11-28, adopted from pickle-ultra-browser PUB-203): if the text
 # extractor itself fails, the old code read the empty output as F-EMPTY —
 # "our tool broke" masquerading as "the page is empty".
-if ! python3 "$HERE/html2text.py" < "$HTML" > "$TXT" 2>/dev/null; then
+if ! python3 "$HERE/html2text.py" "${H2T_ARGS[@]}" < "$HTML" > "$TXT" 2>/dev/null; then
   result fail F-DETECT 0 "$HTTP"; exit 1
 fi
 CHARS=$(wc -m < "$TXT")
