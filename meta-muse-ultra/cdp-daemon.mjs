@@ -706,11 +706,24 @@ class UBPage {
   }
   async goto(url) {
     const s = sessions.get(this.sessionId);
+    let t, waiter;
     const loaded = new Promise(res => {
-      const t = setTimeout(() => res('timeout'), 15000);
-      s.loadWaiters.push(() => { clearTimeout(t); res('loaded'); });
+      t = setTimeout(() => res('timeout'), 15000);
+      waiter = () => { clearTimeout(t); res('loaded'); };
+      s.loadWaiters.push(waiter);
     });
-    await this.cdp('Page.navigate', { url });
+    const r = await this.cdp('Page.navigate', { url });
+    // Page.navigate answers errorText when the navigation itself failed
+    // (DNS, refused, proxy tunnel, unsafe port, aborted download ...).
+    // Chrome then shows its own error page, whose text used to come back
+    // as the page body with status=ok (2026-12 fix). Throw a named error
+    // instead, like Playwright's page.goto, so callers can tell.
+    if (r && r.errorText) {
+      clearTimeout(t);
+      const i = s.loadWaiters.indexOf(waiter);
+      if (i >= 0) s.loadWaiters.splice(i, 1);
+      throw new Error('net_error: ' + r.errorText + ' for ' + url);
+    }
     const how = await loaded;
     if (how === 'timeout') throw new Error('goto: load timeout (15s) for ' + url);
   }

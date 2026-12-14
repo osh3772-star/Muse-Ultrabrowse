@@ -129,6 +129,7 @@ if [ "$MODE" = "open" ]; then
   # F-RATE is transient (a window, not a property of the domain): the
   # ratewin store carries it, routecache must not.
   case "${CODE:-}" in F-RATE|F-HTTP) ;; *) setcache l1 "${CODE:-F-NET}" ;; esac
+  NE=$(field "$T1" nav_error); [ -n "$NE" ] && FINAL_EXTRA=" nav_error=$NE"
   fin L1 fail "${CODE:-F-NET}" "L1:${CODE:-F-NET}" 3
 fi
 
@@ -211,4 +212,6 @@ if [ "$CODE" = "F-AUTH" ] && [ -n "$VAULT_ENTRY" ]; then
   fin L1 fail F-AUTH "$PATHREC>L1:F-AUTH" 5
 fi
 case "${CODE:-}" in F-RATE|F-HTTP) ;; *) setcache l1 "${CODE:-F-NET}" ;; esac
+# A failed navigation names its cause (DNS, refused, proxy tunnel ...).
+NE=$(field "$T1" nav_error); [ -n "$NE" ] && FINAL_EXTRA=" nav_error=$NE"
 fin L1 fail "${CODE:-F-NET}" "$PATHREC>L1:${CODE:-F-NET}" 3

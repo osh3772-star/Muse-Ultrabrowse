@@ -147,7 +147,7 @@ esac
 START=$(date +%s.%N)
 elapsed() { awk -v s="$START" -v e="$(date +%s.%N)" 'BEGIN{printf "%.1f", e-s}'; }
 result_line() { # mode status code chars via
-  echo "%%CHAIN%% lane=L1 mode=$1 status=$2 code=$3 elapsed_s=$(elapsed) chars=$4 via=$5$RESEND_EXTRA$LANDED_EXTRA$HTTP_EXTRA${SETUP_EXTRA:-}"
+  echo "%%CHAIN%% lane=L1 mode=$1 status=$2 code=$3 elapsed_s=$(elapsed) chars=$4 via=$5$RESEND_EXTRA$LANDED_EXTRA$HTTP_EXTRA${SETUP_EXTRA:-}${NAV_EXTRA:-}"
 }
 detect_code() { # file chars -> prints F-IP|F-BOT|F-DETECT|- based on block markers
   # Corroboration (2026-11-27 audit fix, MUSE-001): a keyword alone does not
@@ -280,7 +280,8 @@ if [ "${1:-}" = "open" ] || [ "${1:-}" = "read" ]; then
     return (resourceType === 'Image' || resourceType === 'Font' || resourceType === 'Media') ? 'fail' : 'continue';
   }, 'continue');
   // Fire-and-forget navigate; the settle poll below watches readyState/href.
-  p.cdp('Page.navigate', { url: __URLJSON__ }).catch(() => {});
+  // errorText (DNS, refused, proxy tunnel ...) is kept for the verdict.
+  p.cdp('Page.navigate', { url: __URLJSON__ }).then(r => { if (r && r.errorText) __navErr = r.errorText; }).catch(() => {});
   {
     const pumpStart = Date.now();
     const pumpDeadline = pumpStart + 45000;
@@ -288,6 +289,7 @@ if [ "${1:-}" = "open" ] || [ "${1:-}" = "read" ]; then
     while (Date.now() < pumpDeadline) {
       let st = null;
       try { st = await p.evaluate(() => ({ rs: document.readyState, href: location.href })); } catch (e) {}
+      if (__navErr) break;
       if (st && st.href && st.href !== 'about:blank') sawNav = true;
       if (sawNav && st && st.rs === 'complete' && Date.now() - leanLastPausedAt > 400 && Date.now() - pumpStart > 1000) break;
       if (!sawNav && leanPausedTotal === 0 && Date.now() - pumpStart > 8000) break; // navigation never started
@@ -325,7 +327,7 @@ LEANEOF
     fpPausedTotal++; fpLastPausedAt = Date.now();
     return (resourceType === 'Image' || resourceType === 'Font' || resourceType === 'Media' || !fpAllow(url)) ? 'fail' : 'continue';
   }, 'fail');
-  p.cdp('Page.navigate', { url: __URLJSON__ }).catch(() => {});
+  p.cdp('Page.navigate', { url: __URLJSON__ }).then(r => { if (r && r.errorText) __navErr = r.errorText; }).catch(() => {});
   {
     const pumpStart = Date.now();
     const pumpDeadline = pumpStart + 45000;
@@ -333,6 +335,7 @@ LEANEOF
     while (Date.now() < pumpDeadline) {
       let st = null;
       try { st = await p.evaluate(() => ({ rs: document.readyState, href: location.href })); } catch (e) {}
+      if (__navErr) break;
       if (st && st.href && st.href !== 'about:blank') sawNav = true;
       if (sawNav && st && st.rs === 'complete' && Date.now() - fpLastPausedAt > 400 && Date.now() - pumpStart > 1000) break;
       if (!sawNav && fpPausedTotal === 0 && Date.now() - pumpStart > 8000) break; // navigation never started
@@ -379,7 +382,10 @@ OUTEOF
 )
     fi
   else
-    NAVBLOCK="  try { await p.goto($URLJSON); } catch (e) { /* navigation committed — snapshot anyway */ }"
+    # goto throws "net_error: <errorText>" when the navigation itself
+    # failed; any other throw (load timeout) means it committed, so the
+    # page is still read.
+    NAVBLOCK="  try { await p.goto($URLJSON); } catch (e) { const __m = /^net_error: (\\S+)/.exec(String((e && e.message) || '')); if (__m) __navErr = __m[1]; }"
   fi
   # Body settle poll (2026-11-27): the readyState settle above (or goto's
   # load event in normal mode) can return before an SPA hydrates —
@@ -391,11 +397,17 @@ OUTEOF
   # UB_SETTLE_MS (default 4000). UB_SETTLE=0 disables. Pages that are
   # already complete exit on the stable polls, so fast pages do not pay
   # the cap.
+  # Short bodies are not trusted as stable (2026-12 fix): a page that
+  # fills in after ~0.8s held an empty body for the whole 750ms dwell and
+  # was read as F-EMPTY (open snapshotted it as ok). Stability now counts
+  # only once the body has UB_SETTLE_MIN_CHARS (default 100, the read
+  # lane's F-EMPTY line); a shorter body keeps polling up to the cap. Only
+  # pages that would have failed as empty pay the extra wait.
   SETTLE_MS=4000
   [ "${UB_SETTLE:-}" = "0" ] && SETTLE_MS=0
   [ -n "${UB_SETTLE_MS:-}" ] && SETTLE_MS=$UB_SETTLE_MS
   SETTLEBLOCK=$(cat <<'SETLEOF'
-  {
+  if (!__navErr) {
     const settleMaxMs = __SETTLE_MS__;
     if (settleMaxMs > 0) {
       const settleStart = Date.now();
@@ -406,7 +418,7 @@ OUTEOF
         if (settleLen >= 1500) break;
         if (settleLen >= 0 && settleLen === settleLastLen) {
           settleStable++;
-          if (settleStable >= 3 && Date.now() - settleStart >= 750) break;
+          if (settleStable >= 3 && Date.now() - settleStart >= 750 && settleLen >= __SETTLE_MIN__) break;
         } else { settleStable = 0; if (settleLen >= 0) settleLastLen = settleLen; }
         await new Promise(r => setTimeout(r, 250));
       }
@@ -414,7 +426,12 @@ OUTEOF
   }
 SETLEOF
 )
+  SETTLE_MIN=100
+  [ -n "${UB_SETTLE_MIN_CHARS:-}" ] && SETTLE_MIN=$UB_SETTLE_MIN_CHARS
+  case "$SETTLE_MS" in ''|*[!0-9]*) SETTLE_MS=4000 ;; esac
+  case "$SETTLE_MIN" in ''|*[!0-9]*) SETTLE_MIN=100 ;; esac
   SETTLEBLOCK=${SETTLEBLOCK/__SETTLE_MS__/$SETTLE_MS}
+  SETTLEBLOCK=${SETTLEBLOCK/__SETTLE_MIN__/$SETTLE_MIN}
   TMPJS=$(mktemp /tmp/meta-muse-ultra-XXXXXX.js)
   RAW=$(mktemp /tmp/meta-muse-ultra-raw-XXXXXX.txt)
   OUT=$(mktemp /tmp/meta-muse-ultra-out-XXXXXX.txt)
@@ -440,7 +457,14 @@ try {
       platform: 'Linux', platformVersion: '', architecture: 'x86', model: '', mobile: false, bitness: '64', wow64: false
     }
   }); } catch (e) { /* wrapper flags + profile prefs still guarantee defaults */ }
+  let __navErr = '';
 $NAVBLOCK
+  // Navigation failure (2026-12 fix): Chrome renders its own error page
+  // (chrome-error://chromewebdata/) whose text used to be read back as the
+  // body with status=ok. The errorText from Page.navigate names the
+  // cause; the chrome-error: URL is the fallback signal.
+  if (!__navErr) { try { const __h = await p.evaluate('location.href'); if (/^chrome-error:/.test(String(__h))) __navErr = 'chrome-error'; } catch (e) {} }
+  if (__navErr) console.log('UBNAVERR ' + __navErr);
 $SETTLEBLOCK
   try { const __hs = await p.httpStatus(); if (__hs) console.log('UBHTTPSTATUS ' + __hs); } catch (e) {}
   try { const __auth = await p.evaluate(() => { const pw = !!document.querySelector('input[type="password"]'); if (!pw) return ''; const lp = /(log[-_]?in|sign[-_]?in)/i.test(location.pathname); const bl = document.body ? (document.body.innerText || '').length : 0; return (lp || bl < 2000) ? 'UBAUTHSENTINEL' : ''; }); if (__auth) console.log(__auth); } catch (e) {}
@@ -464,7 +488,7 @@ EOF
     VIA=full
     [ "$LEAN" = "1" ] && VIA=lean
     CHARS=0; [ $RC -eq 0 ] && CHARS=$(wc -m < "$OUT")
-    if [ "$LEAN" != "1" ] && [ "${SETUP_FAIL:-0}" != "1" ] && { [ $RC -ne 0 ] || [ "$CHARS" -lt 100 ]; }; then
+    if [ "$LEAN" != "1" ] && [ "${SETUP_FAIL:-0}" != "1" ] && ! grep -q '^UBNAVERR ' "$RAW" 2>/dev/null && { [ $RC -ne 0 ] || [ "$CHARS" -lt 100 ]; }; then
       # same-lane different attempt: viewport snapshot (giant pages time out on full_page)
       RC2=0; run_attempt 'await p.snapshot()' text || RC2=$?
       CHARS2=0; [ $RC2 -eq 0 ] && CHARS2=$(wc -m < "$OUT")
@@ -486,6 +510,15 @@ EOF
   [ -n "$HTTPSTATUS" ] && HTTP_EXTRA=" http=$HTTPSTATUS"
   if grep -q '^UBHTTPSTATUS ' "$OUT" 2>/dev/null; then
     sed -i '/^UBHTTPSTATUS /d' "$OUT"
+    CHARS=$(wc -m < "$OUT")
+  fi
+  # Navigation error marker (see the generated script). Only the error
+  # code's characters are kept for the verdict line.
+  NAVERR=$(grep -m1 '^UBNAVERR ' "$RAW" 2>/dev/null | sed 's/^UBNAVERR //' | tr -cd 'A-Za-z0-9_:.-' || true)
+  NAV_EXTRA=""
+  [ -n "$NAVERR" ] && NAV_EXTRA=" nav_error=$NAVERR"
+  if grep -q '^UBNAVERR ' "$OUT" 2>/dev/null; then
+    sed -i '/^UBNAVERR /d' "$OUT"
     CHARS=$(wc -m < "$OUT")
   fi
 
@@ -521,6 +554,14 @@ EOF
   fi
   if [ -n "$FINALURL" ]; then
     LANDED_EXTRA=$(python3 -c 'import sys; from urllib.parse import urlparse; a=(urlparse(sys.argv[1]).hostname or "").lower(); b=(urlparse(sys.argv[2]).hostname or "").lower(); print(f" landed_elsewhere=1 from_host={a} to_host={b}" if a and b and a != b else "")' "$URL" "$FINALURL" 2>/dev/null || true)
+  fi
+  # Navigation failed (2026-12 fix): the body is Chrome's own error page,
+  # never the site. F-NET, exit 1, no body. An error status from the server
+  # itself (an empty 4xx/5xx shows Chrome's page too) stays F-HTTP below.
+  if [ -n "$NAVERR" ] && ! { [ -n "$HTTPSTATUS" ] && [ "$HTTPSTATUS" -ge 400 ]; }; then
+    [ "${UB_DEBUG:-}" = "1" ] && cat "$OUT" >&2
+    LANDED_EXTRA=""  # chrome-error:// is not a place the site sent us
+    result_line "$MODE" fail F-NET 0 "$VIA"; exit 1
   fi
   # Login wall (2026-11-27 audit fix, MUSE-002): the generated script probes
   # the live DOM for a password field (dynamic forms included) and prints a
