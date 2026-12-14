@@ -167,7 +167,37 @@ check_dir "chrome-home" "$MUSE_ULTRA_CHROME_HOME" 0 1
 if [ -z "$UB_PROXY" ]; then
   skip "proxy" "not configured — direct connection is the default"
 elif timeout 5 bash -c "exec 3<>/dev/tcp/$UB_PROXY_HOST/$UB_PROXY_PORT" 2>/dev/null; then
-  ok "proxy" "reachable: $UB_PROXY_HOST:$UB_PROXY_PORT"
+  # An open port is not a working proxy (2026-12 fix): a socks5:// proxy
+  # passed this check while every L0 fetch through it timed out. Send one
+  # real request the way fetch.sh does (same curl proxy URL), unless
+  # UB_DOCTOR_PROBE=0. UB_DOCTOR_PROBE_URL picks the target.
+  PROBE_URL="${UB_DOCTOR_PROBE_URL:-https://www.gstatic.com/generate_204}"
+  PROBE_HOST="$(printf '%s' "$PROBE_URL" | sed -E 's#^[a-zA-Z]+://([^/@]*@)?([^/:?#]*).*#\2#')"
+  if [ "${UB_DOCTOR_PROBE:-1}" = "0" ]; then
+    ok "proxy" "reachable: $UB_PROXY_HOST:$UB_PROXY_PORT (TCP only; round-trip probe off)"
+  elif ! command -v curl >/dev/null 2>&1; then
+    warn "proxy" "reachable: $UB_PROXY_HOST:$UB_PROXY_PORT (TCP only; curl missing, no round-trip probe)"
+  else
+    PROBE_OUT="$(curl -s -o /dev/null -w '%{http_code} %{http_connect}' -x "${UB_PROXY_FOR_CURL:-$UB_PROXY}" \
+      --max-time "${UB_DOCTOR_PROBE_TIMEOUT:-10}" "$PROBE_URL" 2>/dev/null)"; PROBE_RC=$?
+    PROBE_HTTP="${PROBE_OUT%% *}"; PROBE_CONNECT="${PROBE_OUT##* }"
+    if [ "$PROBE_RC" = 0 ] && [ "$PROBE_HTTP" != "000" ] && [ "$PROBE_HTTP" != "407" ]; then
+      ok "proxy" "working: $UB_PROXY_HOST:$UB_PROXY_PORT — request to $PROBE_HOST answered http=$PROBE_HTTP"
+    else
+      case "$PROBE_RC" in
+        28) HINT="timed out" ;;
+        5|6) HINT="name lookup failed" ;;
+        7) HINT="connection refused" ;;
+        35|60) HINT="TLS through the proxy failed (CA not trusted by curl?)" ;;
+        52|56) HINT="the proxy dropped the request (wrong proxy scheme for this port?)" ;;
+        97) HINT="SOCKS handshake failed (wrong proxy scheme for this port?)" ;;
+        *) HINT="curl exit $PROBE_RC" ;;
+      esac
+      case "$PROBE_CONNECT" in 4??|5??) HINT="the proxy refused the tunnel (CONNECT http=$PROBE_CONNECT)" ;; esac
+      [ "$PROBE_HTTP" = "407" ] && HINT="the proxy asks for credentials (http=407)"
+      bad "proxy" "port open but a request through it failed: $UB_PROXY_HOST:$UB_PROXY_PORT -> $PROBE_HOST ($HINT) — L0 fetches will fail"
+    fi
+  fi
 else
   bad "proxy" "not reachable: $UB_PROXY_HOST:$UB_PROXY_PORT (TCP connect failed)"
 fi

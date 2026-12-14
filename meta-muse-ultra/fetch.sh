@@ -24,7 +24,9 @@ esac
 # (config.env) > HTTPS_PROXY env > empty = direct connection. No proxy
 # address is baked into this script.
 . "$HERE/ub-config.sh"
-PROXY="$UB_PROXY"
+# curl gets UB_PROXY_FOR_CURL: socks5:// is sent as socks5h:// so the
+# proxy, not this host's resolver, looks the name up (see ub-config.sh).
+PROXY="${UB_PROXY_FOR_CURL:-$UB_PROXY}"
 UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36'
 MAXTIME="${L0_TIMEOUT:-20}"
 MINCHARS="${L0_MINCHARS:-100}"

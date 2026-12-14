@@ -49,8 +49,26 @@ if [ -n "$UB_PROXY" ]; then
     *://*@*) UB_PROXY_FOR_CHROME="${UB_PROXY%%://*}://${UB_PROXY_HOST}:${UB_PROXY_PORT}" ;;
     *) UB_PROXY_FOR_CHROME="$UB_PROXY" ;;
   esac
+  # Chrome knows socks5:// (names go to the proxy) but not curl's
+  # socks5h:// / socks4a:// spellings, which it would reject.
+  case "$UB_PROXY_FOR_CHROME" in
+    socks5h://*) UB_PROXY_FOR_CHROME="socks5://${UB_PROXY_FOR_CHROME#*://}" ;;
+    socks4a://*) UB_PROXY_FOR_CHROME="socks4://${UB_PROXY_FOR_CHROME#*://}" ;;
+  esac
 fi
 export UB_PROXY_FOR_CHROME
+# Proxy URL for curl (2026-12 fix). With socks5:// curl resolves the
+# target's name LOCALLY and sends only the IP; on hosts whose resolver
+# answers fake addresses (198.18.0.0/15 behind a tunnel) every L0 fetch
+# then timed out, while Chrome (which sends names over SOCKS5) worked.
+# socks5h:// / socks4a:// make curl send the name to the proxy, which is
+# what a SOCKS proxy in front of the network expects.
+UB_PROXY_FOR_CURL="$UB_PROXY"
+case "$UB_PROXY" in
+  socks5://*|SOCKS5://*) UB_PROXY_FOR_CURL="socks5h://${UB_PROXY#*://}" ;;
+  socks4://*|SOCKS4://*) UB_PROXY_FOR_CURL="socks4a://${UB_PROXY#*://}" ;;
+esac
+export UB_PROXY_FOR_CURL
 
 # Local socat relay in front of the proxy. Some sandboxes refuse Chrome's
 # own CONNECT while letting other processes through; the relay hides the

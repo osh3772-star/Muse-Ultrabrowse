@@ -41,7 +41,12 @@ if [ -n "$UB_PROXY" ]; then
         sleep 0.25
       done
     fi
-    PROXY_ARGS=(--proxy-server="http://127.0.0.1:$RELAY_PORT")
+    # The relay is a plain TCP pipe, so Chrome must still speak the
+    # proxy's own protocol through it: a SOCKS proxy stays socks (2026-12
+    # fix — http:// here made Chrome talk HTTP to a SOCKS server).
+    RELAY_SCHEME=http
+    case "$UB_PROXY_FOR_CHROME" in socks4://*|socks5://*) RELAY_SCHEME="${UB_PROXY_FOR_CHROME%%://*}" ;; esac
+    PROXY_ARGS=(--proxy-server="$RELAY_SCHEME://127.0.0.1:$RELAY_PORT")
   elif [ -n "$UB_PROXY_FOR_CHROME" ]; then
     PROXY_ARGS=(--proxy-server="$UB_PROXY_FOR_CHROME")
   fi
