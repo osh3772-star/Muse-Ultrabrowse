@@ -36,7 +36,9 @@ VAULT_ENTRY=$(python3 "$HERE/vault-match.py" "$DOMAIN" 2>/dev/null || true)
 CACHE=$(python3 "$HERE/routecache.py" get "$DOMAIN" 2>/dev/null || echo "l0=- l1=-")
 L0C=$(echo "$CACHE" | sed -n 's/.*l0=\([^ ]*\).*/\1/p')
 L1C=$(echo "$CACHE" | sed -n 's/.*l1=\([^ ]*\).*/\1/p')
-START=$(date +%s.%N)
+# fast.mjs hands a read over with its own start time, so elapsed_s still
+# counts from the caller's request (2026-12 round 3).
+START=${UB_CHAIN_START:-$(date +%s.%N)}
 elapsed() { awk -v s="$START" -v e="$(date +%s.%N)" 'BEGIN{printf "%.1f", e-s}'; }
 T0=$(mktemp /tmp/meta-muse-ultra-chain-l0-XXXXXX.txt)
 T1=$(mktemp /tmp/meta-muse-ultra-chain-l1-XXXXXX.txt)
@@ -143,7 +145,14 @@ PATHREC=""
 if [ "$L0C" != "-" ] && [ "$L0C" != "ok" ]; then
   PATHREC="L0:skip($L0C)"
 else
-  "$HERE/fetch.sh" "$URL" > "$T0" 2>/dev/null
+  # UB_L0_PRESET (2026-12 round 3): fast.mjs already ran the L0 fetch (the
+  # same checks as fetch.sh, in process) and passes its output, so the page
+  # is not fetched a second time.
+  if [ -n "${UB_L0_PRESET:-}" ] && [ -f "$UB_L0_PRESET" ]; then
+    cp "$UB_L0_PRESET" "$T0"
+  else
+    "$HERE/fetch.sh" "$URL" > "$T0" 2>/dev/null
+  fi
   ST=$(field "$T0" status); CODE=$(field "$T0" code)
   if [ "$ST" = "ok" ]; then
     setcache l0 ok

@@ -404,15 +404,47 @@ OUTEOF
     # failed; any other throw (load timeout) means it committed, so the
     # page is still read.
     NAVBLOCK="  try { await p.goto($URLJSON); } catch (e) { const __m = /^net_error: (\\S+)/.exec(String((e && e.message) || '')); if (__m) __navErr = __m[1]; }"
+    if [ "$MODE" = "read" ] && [ "${UB_READ_EARLY:-1}" != "0" ]; then
+      # Read on text, not on load (2026-12 round 3): goto waits for the
+      # load event, i.e. for every image, font and late script. A read
+      # needs the document's text, which is there once the HTML is parsed
+      # (readyState leaves 'loading'). Measured on a GitHub repo page: load
+      # 3.7-4.4s, text complete and stable at 1.3-1.6s. The body settle
+      # poll below still waits out late renders. No read while the HTML is
+      # still arriving, however long the body already is: a server that
+      # pauses mid-document would be cut (tests/server.py /stream). Same
+      # 15s cap as goto. UB_READ_EARLY=0 restores goto.
+      NAVBLOCK=$(cat <<'EARLYEOF'
+  {
+    const __nav = p.cdp('Page.navigate', { url: __URLJSON__ }).then(r => { if (r && r.errorText) __navErr = r.errorText; }).catch(() => {});
+    const navStart = Date.now();
+    let sawNav = false;
+    while (Date.now() - navStart < 15000) {
+      if (__navErr) break;
+      let st = null;
+      try { st = await p.evaluate(() => ({ rs: document.readyState, href: location.href, n: document.body ? (document.body.innerText || '').length : 0 })); } catch (e) {}
+      if (__navErr) break;
+      if (st && st.href && st.href !== 'about:blank') sawNav = true;
+      if (sawNav && st && st.rs !== 'loading') break;
+      // 10ms for the first second: a fast page parses in tens of ms,
+      // and a 50ms step there cost more than goto's own wait.
+      await new Promise(r => setTimeout(r, Date.now() - navStart < 1000 ? 10 : 50));
+    }
+    await Promise.race([__nav, new Promise(r => setTimeout(r, 1000))]);
+  }
+EARLYEOF
+)
+      NAVBLOCK=${NAVBLOCK/__URLJSON__/"$URLJSON"}
+    fi
   fi
   # Body settle poll (2026-11-27): the readyState settle above (or goto's
   # load event in normal mode) can return before an SPA hydrates —
   # measured on a Musinsa campaign page: innerText 1 char at load,
   # ~2,900 chars 2s later, which surfaced as F-EMPTY. Before extraction,
   # poll the body text length: stop when it reaches 1500 chars or stops
-  # growing (3 consecutive equal polls, with a 750ms minimum dwell so a
-  # not-yet-started hydration is not mistaken for stable), capped at
-  # UB_SETTLE_MS (default 4000). UB_SETTLE=0 disables. Pages that are
+  # growing (round 3: quiet for UB_SETTLE_QUIET_MS after load, or 750ms
+  # while still loading, so a not-yet-started hydration is not mistaken
+  # for stable), capped at UB_SETTLE_MS (default 4000). UB_SETTLE=0 disables. Pages that are
   # already complete exit on the stable polls, so fast pages do not pay
   # the cap.
   # Short bodies are not trusted as stable (2026-12 fix): a page that
@@ -428,17 +460,24 @@ OUTEOF
   if (!__navErr && __isPage) {
     const settleMaxMs = __SETTLE_MS__;
     if (settleMaxMs > 0) {
+      // Change detection (2026-12 round 3) instead of a fixed dwell: poll
+      // every 100ms and stop once the body has not changed for
+      // UB_SETTLE_QUIET_MS (250) after the page finished loading, or for
+      // 750ms while it is still loading (the old minimum dwell, now
+      // measured as quiet time). A 500-char page read went 1.05s -> 0.61s.
       const settleStart = Date.now();
-      let settleLastLen = -1, settleStable = 0;
+      let settleLastLen = -1, settleChangedAt = Date.now();
       while (Date.now() - settleStart < settleMaxMs) {
-        let settleLen = -1;
-        try { settleLen = await p.evaluate(() => (document.body ? (document.body.innerText || '').length : 0)); } catch (e) {}
-        if (settleLen >= 1500) break;
-        if (settleLen >= 0 && settleLen === settleLastLen) {
-          settleStable++;
-          if (settleStable >= 3 && Date.now() - settleStart >= 750 && settleLen >= __SETTLE_MIN__) break;
-        } else { settleStable = 0; if (settleLen >= 0) settleLastLen = settleLen; }
-        await new Promise(r => setTimeout(r, 250));
+        let st = null;
+        try { st = await p.evaluate(() => ({ n: document.body ? (document.body.innerText || '').length : 0, rs: document.readyState })); } catch (e) {}
+        const now = Date.now();
+        if (st) {
+          if (st.n >= 1500) break;
+          if (st.n !== settleLastLen) { settleLastLen = st.n; settleChangedAt = now; }
+          const quiet = now - settleChangedAt;
+          if (st.n >= __SETTLE_MIN__ && ((st.rs === 'complete' && quiet >= __SETTLE_QUIET__) || quiet >= 750)) break;
+        }
+        await new Promise(r => setTimeout(r, 100));
       }
     }
   }
@@ -449,6 +488,9 @@ SETLEOF
   case "$SETTLE_MS" in ''|*[!0-9]*) SETTLE_MS=4000 ;; esac
   case "$SETTLE_MIN" in ''|*[!0-9]*) SETTLE_MIN=100 ;; esac
   SETTLEBLOCK=${SETTLEBLOCK/__SETTLE_MS__/$SETTLE_MS}
+  SETTLE_QUIET=${UB_SETTLE_QUIET_MS:-250}
+  case "$SETTLE_QUIET" in ''|*[!0-9]*) SETTLE_QUIET=250 ;; esac
+  SETTLEBLOCK=${SETTLEBLOCK/__SETTLE_QUIET__/$SETTLE_QUIET}
   # __SETTLE_MIN__ is filled per attempt in run_attempt (see the retry note).
   TMPJS=$(mktemp /tmp/meta-muse-ultra-XXXXXX.js)
   RAW=$(mktemp /tmp/meta-muse-ultra-raw-XXXXXX.txt)

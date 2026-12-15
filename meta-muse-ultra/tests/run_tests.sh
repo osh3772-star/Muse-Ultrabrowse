@@ -34,6 +34,8 @@ cleanup() {
   pkill -f "^bash $T/idle-stop.sh" 2>/dev/null || true
   pkill -f "^bash $T/stubtree/idle-stop.sh" 2>/dev/null || true
   pkill -f "^bash $T/kwtree/idle-stop.sh" 2>/dev/null || true
+  "$T/fast.sh" stop >/dev/null 2>&1 || true
+  for d in fast-socks fast-http; do MUSE_ULTRA_STATE_DIR="$T/$d" "$T/fast.sh" stop >/dev/null 2>&1 || true; done
   rm -rf "$T"
 }
 trap cleanup EXIT
@@ -486,6 +488,68 @@ for CPS in 403 407; do
 done
 fuser -k "$CPPORT/tcp" 2>/dev/null || true
 
+# --- Speed round 3 (2026-12): fast.mjs resident read service ---
+# fast.mjs ports fetch.sh's L0 into a resident process (kept-alive sockets,
+# html2text workers). Its /l0 output must equal fetch.sh's byte for byte
+# except elapsed_s, and its /read must equal chain.sh read's.
+fx() { (cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 60 ./fast.sh "$@" 2>/dev/null); }
+noel() { sed -E 's/ elapsed_s=[0-9.]+//; s/ wait_ms=[0-9]+//'; }
+l0full() { (cd "$T" && env -u HTTPS_PROXY -u https_proxy ./fetch.sh "http://127.0.0.1:$PORT/$1" 2>/dev/null); }
+fx start >/dev/null
+check "fast service answers status" '"fast":"up"' "$(fx status)"
+check "fast socket is owner-only" '600' "$(stat -c %a "$MUSE_ULTRA_STATE_DIR/fast.sock" 2>/dev/null)"
+for r in longdoc challenge login public 401 403 tiny gone404 e500 euckr eucmeta utf16 doc.pdf notype data.json redir; do
+  python3 "$T/ratewin.py" ok 127.0.0.1
+  A=$(l0full "$r" | noel; echo "rc=${PIPESTATUS[0]}")
+  python3 "$T/ratewin.py" ok 127.0.0.1
+  B=$(fx l0 "http://127.0.0.1:$PORT/$r" | noel; echo "rc=${PIPESTATUS[0]}")
+  check "fast L0 equals fetch.sh: /$r" 'same' "$([ "$A" = "$B" ] && echo same || printf 'differ\n--fetch.sh--\n%s\n--fast--\n%s' "$(printf '%s' "$A" | tail -3)" "$(printf '%s' "$B" | tail -3)")"
+done
+python3 "$T/ratewin.py" ok 127.0.0.1
+A=$(l0full throttle | noel)
+python3 "$T/ratewin.py" ok 127.0.0.1
+B=$(fx l0 "http://127.0.0.1:$PORT/throttle" | noel)
+check "fast L0 equals fetch.sh: /throttle" 'same' "$([ "$A" = "$B" ] && echo same || echo "differ: $(printf '%s' "$A" | tail -1) | $(printf '%s' "$B" | tail -1)")"
+python3 "$T/ratewin.py" note 127.0.0.1 60000
+FRW=$(fx l0 "http://127.0.0.1:$PORT/public" | grep '^%%CHAIN%%')
+check "fast L0 honours a long rate window" 'not_sent=1' "$FRW"
+check "fast L0 rate window verdict is F-RATE" 'code=F-RATE' "$FRW"
+python3 "$T/ratewin.py" ok 127.0.0.1
+for r in public gone404 doc.pdf; do
+  python3 "$T/ratewin.py" ok 127.0.0.1
+  A=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy UB_ROUTECACHE=0 timeout 90 ./chain.sh read "http://127.0.0.1:$PORT/$r" 2>/dev/null | noel; echo "rc=${PIPESTATUS[0]}")
+  python3 "$T/ratewin.py" ok 127.0.0.1
+  B=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy UB_ROUTECACHE=0 timeout 90 ./fast.sh read "http://127.0.0.1:$PORT/$r" 2>/dev/null | noel; echo "rc=${PIPESTATUS[0]}")
+  check "fast read equals chain read: /$r" 'same' "$([ "$A" = "$B" ] && echo same || echo "differ: $(printf '%s' "$A" | tail -2 | tr '\n' ' ') | $(printf '%s' "$B" | tail -2 | tr '\n' ' ')")"
+done
+check "fast read of a 404 names the L0 path" 'path=L0:F-HTTP' "$(fx read "http://127.0.0.1:$PORT/gone404")"
+check "fast read of a PDF hands to pdf.sh" 'next_action=pdf.sh' "$(fx read "http://127.0.0.1:$PORT/doc.pdf")"
+fx stop >/dev/null
+check "fast stop removes the socket" 'gone' "$([ -S "$MUSE_ULTRA_STATE_DIR/fast.sock" ] && echo still || echo gone)"
+# A socks proxy is not spoken by fast.mjs: reads go to fetch.sh unchanged.
+FS="$T/fast-socks"
+fxs() { (cd "$T" && env -u HTTPS_PROXY -u https_proxy -u NO_PROXY -u no_proxy MUSE_ULTRA_STATE_DIR="$FS" UB_PROXY="socks5://127.0.0.1:1" L0_TIMEOUT=3 timeout 60 "$@" 2>/dev/null); }
+fxs ./fast.sh start >/dev/null
+check "fast reports an unsupported socks proxy" '"proxy":"socks5' "$(fxs ./fast.sh status)"
+A=$(fxs ./fetch.sh "http://127.0.0.1:$PORT/public" | noel); B=$(fxs ./fast.sh l0 "http://127.0.0.1:$PORT/public" | noel)
+check "fast L0 under socks equals fetch.sh" 'same' "$([ "$A" = "$B" ] && echo same || echo "differ: $A | $B")"
+fxs ./fast.sh stop >/dev/null
+# An http proxy is spoken by fast.mjs itself (absolute URI and CONNECT).
+CPPORT=18982; fuser -k "$CPPORT/tcp" 2>/dev/null || true
+(cd "$T" && nohup python3 -I "$HERE/connectproxy.py" "$CPPORT" 403 > "$T/cp.out" 2>&1 & echo $! > "$T/cp.pid")
+for i in $(seq 1 20); do (exec 3<>"/dev/tcp/127.0.0.1/$CPPORT") 2>/dev/null && break; sleep 0.25; done
+FH="$T/fast-http"
+fxh() { (cd "$T" && env -u HTTPS_PROXY -u https_proxy -u NO_PROXY -u no_proxy MUSE_ULTRA_STATE_DIR="$FH" UB_PROXY="http://127.0.0.1:$CPPORT" L0_TIMEOUT=5 timeout 60 "$@" 2>/dev/null); }
+fxh ./fast.sh start >/dev/null
+check "fast speaks an http proxy itself" '"proxy":"http"' "$(fxh ./fast.sh status)"
+for u in http://ub-proxy-test.invalid/ https://ub-proxy-test.invalid/; do
+  A=$(fxh ./fetch.sh "$u" | noel); B=$(fxh ./fast.sh l0 "$u" | noel)
+  check "fast L0 via a refusing http proxy equals fetch.sh: $u" 'same' "$([ "$A" = "$B" ] && echo same || echo "differ: $A | $B")"
+done
+fxh ./fast.sh stop >/dev/null
+kill "$(cat "$T/cp.pid")" 2>/dev/null || true
+fuser -k "$CPPORT/tcp" 2>/dev/null || true
+
 # --- generated read/open script against a mock page (2026-12) ---
 # tests/mock-client.mjs stands in for the daemon: no browser needed, so the
 # navigation-error and settle logic is covered on every machine.
@@ -586,8 +650,10 @@ if [ "${UB_TEST_SKIP_L1:-}" != "1" ]; then
   check "L1 short page is F-EMPTY" 'code=F-EMPTY' "$L1TINY"
   check "L1 short page pays the settle wait once" 'once' "$(awk -v t="$L1TINY_S" 'BEGIN{print (t+0 < 7.5) ? "once" : "twice:" t}')"
   # Chrome starts with the Google background requests switched off
-  # (time query, AI mode eligibility, search preconnect; net-log measured)
-  CHCMD=$(for d in /proc/[0-9]*; do a=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null) || continue; case "$a" in *"--user-data-dir=$T/profile "*) echo "$a"; break ;; esac; done)
+  # (time query, AI mode eligibility, search preconnect; net-log measured).
+  # The browser process only: renderers carry --user-data-dir too, and a
+  # lower renderer pid was picked first once (2026-12-15).
+  CHCMD=$(for d in /proc/[0-9]*; do a=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null) || continue; case "$a" in *"--type="*) continue ;; *"--user-data-dir=$T/profile "*) echo "$a"; break ;; esac; done)
   check "Chrome starts with Google background requests off" 'NetworkTimeServiceQuerying,AimEnabled,AimServerRequestOnStartupEnabled,AimServerEligibilityEnabled,PreconnectToSearch' "$CHCMD"
   # A daemon killed hard leaves its Chrome holding the profile lock: the
   # next daemon must clear it, and stop must too (bug 4, round 2).
@@ -853,6 +919,17 @@ EOF
   check "api read rejects a non-URL" 'F-API-ARG' "$(curl -s -X POST -H "X-API-Key: $APIKEY" -H 'content-type: application/json' -d '{"url":"not-a-url"}' "$APIBASE/v1/read")"
   kill $(cat "$T/api.pid") 2>/dev/null || true
   fuser -k "$APIPORT/tcp" 2>/dev/null || true
+
+  # --- Speed round 3 (2026-12): early read + change-detection settle ---
+  S0=$(date +%s.%N); HOUT=$(l1 hangimg)
+  HS=$(awk -v s="$S0" -v e="$(date +%s.%N)" 'BEGIN{printf "%.1f", e-s}')
+  check "L1 reads a page whose image never loads" 'status=ok' "$HOUT"
+  check "L1 does not wait for the load event once text is there" 'early' "$(awk -v t="$HS" 'BEGIN{print (t+0 < 4) ? "early" : "waited:" t}')"
+  check "L1 read of a page streamed in two parts keeps the tail" 'STREAM-TAIL-MARKER' "$(cd "$T" && env -u HTTPS_PROXY -u https_proxy timeout 90 ./run.sh read "http://127.0.0.1:$PORT/stream" 2>/dev/null)"
+  check "L1 with UB_READ_EARLY=0 still reads" 'status=ok' "$(cd "$T" && env -u HTTPS_PROXY -u https_proxy UB_READ_EARLY=0 timeout 90 ./run.sh read "http://127.0.0.1:$PORT/public" 2>/dev/null | grep '^%%CHAIN%%')"
+  python3 "$T/ratewin.py" ok 127.0.0.1
+  check "fast read of a late page goes L0 then L1" 'path=L0:F-EMPTY>L1:ok' "$(cd "$T" && env -u HTTPS_PROXY -u https_proxy UB_ROUTECACHE=0 timeout 90 ./fast.sh read "http://127.0.0.1:$PORT/late900" 2>/dev/null | grep '^%%CHAIN%%')"
+  "$T/fast.sh" stop >/dev/null 2>&1 || true
 
   # --- Parallel instances (2026-12-01): env bundles + isolation ---
   check "instances env w1 pins its api port" 'UB_API_PORT=18766' "$(bash "$T/instances.sh" env w1)"

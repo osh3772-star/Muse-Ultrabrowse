@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import http.server, socketserver
+import http.server, socketserver, time
 
 LONG = ("Cloudflare errors explained: an Access Denied page appears when a rule blocks a request. "
         "A visitor may see 'Attention Required' or a challenge that asks 'verify you are human'. "
@@ -108,6 +108,30 @@ class H(http.server.BaseHTTPRequestHandler):
             port = host.rsplit(":", 1)[-1] if ":" in host else "8937"
             self.send_response(302); self.send_header("Location", f"http://127.0.0.1:{port}/public")
             self.send_header("Content-Length", "0"); self.end_headers(); return
+        # Speed round 3 (2026-12): /hangimg has full text but an image that
+        # never finishes, so the load event waits ~10s; an early read must not.
+        # /stream sends ~2000 chars, pauses 1.5s mid-body, then the tail; a
+        # read must still include the tail (the quiet guard).
+        if self.path == "/hangimg":
+            b = ('<html><head><title>Hang</title></head><body><p>' + PUB +
+                 '</p><img src="/slowpixel"></body></html>').encode()
+            self.send_response(200); self.send_header("Content-Type","text/html; charset=utf-8")
+            self.send_header("Content-Length",str(len(b))); self.end_headers(); self.wfile.write(b); return
+        if self.path == "/slowpixel":
+            time.sleep(10)
+            try:
+                self.send_response(404); self.send_header("Content-Length","0"); self.end_headers()
+            except Exception: pass
+            return
+        if self.path == "/stream":
+            head = ('<html><head><title>Stream</title></head><body><p>' + PUB + '</p>').encode()
+            tail = b'<p>STREAM-TAIL-MARKER the rest of the document arrived later.</p></body></html>'
+            self.send_response(200); self.send_header("Content-Type","text/html; charset=utf-8")
+            self.send_header("Content-Length",str(len(head)+len(tail))); self.end_headers()
+            self.wfile.write(head); self.wfile.flush(); time.sleep(1.5)
+            try: self.wfile.write(tail)
+            except Exception: pass
+            return
         if self.path == "/ratelimit":
             HITS["ratelimit"] = HITS.get("ratelimit", 0) + 1
             if HITS["ratelimit"] == 1:

@@ -77,20 +77,10 @@ def decode(data, header_charset):
         return data.decode("utf-8", errors="replace")
 
 
-def main():
-    args = sys.argv[1:]
-    charset, raw = None, False
-    while args:
-        a = args.pop(0)
-        if a == "--charset" and args:
-            charset = args.pop(0)
-        elif a == "--raw":
-            raw = True
-    html = decode(sys.stdin.buffer.read(), charset)
+def convert(data, charset, raw):
+    html = decode(data, charset)
     if raw:
-        text = html.replace("\r\n", "\n").strip()
-        sys.stdout.buffer.write(text.encode("utf-8"))
-        return
+        return html.replace("\r\n", "\n").strip()
     p = TextExtract()
     try:
         p.feed(html)
@@ -100,7 +90,54 @@ def main():
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n\s*\n+", "\n\n", text)
     lines = [ln.strip() for ln in text.splitlines()]
-    text = "\n".join(ln for ln in lines if ln)
+    return "\n".join(ln for ln in lines if ln)
+
+
+def serve():
+    # --serve (2026-12 round 3): one long-lived worker for fast.mjs, so a
+    # read does not pay a python start (~20ms) for the same conversion.
+    # Frame in: 4-byte big-endian header length, JSON header {"n", "charset",
+    # "raw"}, then n body bytes. Frame out: 1 status byte (0 ok, 1 failed:
+    # the same case where the one-shot run exits non-zero), 4-byte length,
+    # UTF-8 text.
+    import json, struct
+    rd, wr = sys.stdin.buffer, sys.stdout.buffer
+    def readn(n):
+        buf = b""
+        while len(buf) < n:
+            chunk = rd.read(n - len(buf))
+            if not chunk:
+                raise EOFError
+            buf += chunk
+        return buf
+    while True:
+        try:
+            hl = struct.unpack(">I", readn(4))[0]
+            hdr = json.loads(readn(hl).decode("utf-8"))
+            body = readn(int(hdr.get("n", 0)))
+        except EOFError:
+            return
+        try:
+            out, st = convert(body, hdr.get("charset"), bool(hdr.get("raw"))).encode("utf-8"), 0
+        except Exception:
+            out, st = b"", 1
+        wr.write(bytes([st]) + struct.pack(">I", len(out)) + out)
+        wr.flush()
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ["--serve"]:
+        serve()
+        return
+    charset, raw = None, False
+    while args:
+        a = args.pop(0)
+        if a == "--charset" and args:
+            charset = args.pop(0)
+        elif a == "--raw":
+            raw = True
+    text = convert(sys.stdin.buffer.read(), charset, raw)
     sys.stdout.buffer.write(text.encode("utf-8"))
 
 if __name__ == "__main__":
