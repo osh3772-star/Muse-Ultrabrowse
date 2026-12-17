@@ -600,10 +600,20 @@ EOF
   # Agent-first output contract: success -> body + result line, exit 0.
   # Failure -> result line ONLY (no body: block pages/empty shells are wasted
   # tokens), exit 1. UB_DEBUG=1 sends the failed body to stderr for diagnosis.
+  # Proxy refusal (2026-12-17): Chrome's tunnel/proxy-auth errors are the
+  # egress proxy's answer, not the network. ub_nav_proxy_verdict asks the
+  # proxy once more for its status; F-PROXY when it refused, F-NET (with
+  # proxy_status=) when it failed upstream.
+  PROXYV=""
+  if [ -n "$NAVERR" ]; then
+    PROXYV=$(ub_nav_proxy_verdict "$NAVERR" "$URL" || true)
+    [ -n "$PROXYV" ] && [ "${PROXYV#* }" != "-" ] && NAV_EXTRA="$NAV_EXTRA proxy_status=${PROXYV#* }"
+  fi
   if [ $RC -ne 0 ]; then
     if [ $RC -eq 124 ]; then CODE=F-TIMEOUT;
     elif grep -q 'invalid_selector:' "$RAW" 2>/dev/null; then CODE=F-SELECTOR;
     elif [ "${SETUP_FAIL:-0}" = "1" ]; then CODE=F-SETUP;
+    elif [ -n "$PROXYV" ]; then CODE="${PROXYV%% *}";
     else CODE=F-NET; fi
     head -30 "$RAW" >&2
     result_line "$MODE" fail "$CODE" 0 "$VIA"
@@ -647,7 +657,8 @@ EOF
       LANDED_EXTRA="$LANDED_EXTRA fp_blocked=1"
       result_line "$MODE" fail F-EMPTY 0 "$VIA"; exit 1
     fi
-    result_line "$MODE" fail F-NET 0 "$VIA"; exit 1
+    NAVCODE=F-NET; [ -n "$PROXYV" ] && NAVCODE="${PROXYV%% *}"
+    result_line "$MODE" fail "$NAVCODE" 0 "$VIA"; exit 1
   fi
   # Not a page (2026-12 round 2): a PDF or other file the browser opened
   # has no text to read. F-TYPE with the type named, like L0; a PDF goes

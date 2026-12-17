@@ -31,11 +31,12 @@ cleanup() {
   "$T/run.sh" stop >/dev/null 2>&1 || true
   fuser -k "$PORT/tcp" 2>/dev/null || true
   fuser -k "18981/tcp" 2>/dev/null || true
+  fuser -k "18983/tcp" "18984/tcp" 2>/dev/null || true
   pkill -f "^bash $T/idle-stop.sh" 2>/dev/null || true
   pkill -f "^bash $T/stubtree/idle-stop.sh" 2>/dev/null || true
   pkill -f "^bash $T/kwtree/idle-stop.sh" 2>/dev/null || true
   "$T/fast.sh" stop >/dev/null 2>&1 || true
-  for d in fast-socks fast-http; do MUSE_ULTRA_STATE_DIR="$T/$d" "$T/fast.sh" stop >/dev/null 2>&1 || true; done
+  for d in fast-socks fast-http fast-px; do MUSE_ULTRA_STATE_DIR="$T/$d" "$T/fast.sh" stop >/dev/null 2>&1 || true; done
   rm -rf "$T"
 }
 trap cleanup EXIT
@@ -609,6 +610,117 @@ check "short page took the viewport retry" 'via=viewport' "$SHORT"
 check "viewport retry does not repeat the settle wait" 'once' "$(awk -v t="$SHORT_S" 'BEGIN{print (t+0 < 5.5) ? "once" : "twice:" t}')"
 
 # --- L1 (run.sh + daemon) ---
+# --- F-PROXY (2026-12-17): the egress proxy refusing a domain ---------------
+# A proxy that turns a domain away (CONNECT 403, credentials wanted 407,
+# socks5 "not allowed by ruleset") used to read as F-NET, the same as a dead
+# network. It is F-PROXY now, with proxy_status= naming the answer; a proxy
+# that tried and failed upstream (CONNECT 5xx) stays F-NET. chain.sh does
+# not start L1 after an L0 F-PROXY: Chrome goes out through the same proxy.
+PXPORT=18983; PXSOCKS=18984
+pxstart() {
+  fuser -k "$PXPORT/tcp" 2>/dev/null || true
+  (cd "$T" && nohup python3 -I "$HERE/connectproxy.py" "$PXPORT" "$1" > "$T/px.out" 2>&1 & echo $! > "$T/px.pid")
+  for i in $(seq 1 20); do (exec 3<>"/dev/tcp/127.0.0.1/$PXPORT") 2>/dev/null && break; sleep 0.25; done
+}
+pxstop() { kill "$(cat "$T/px.pid")" 2>/dev/null || true; fuser -k "$PXPORT/tcp" 2>/dev/null || true; }
+# px <proxy> <cmd...>: run in the suite tree through that proxy, no cache.
+px() { local p="$1"; shift; (cd "$T" && env -u HTTPS_PROXY -u https_proxy -u NO_PROXY -u no_proxy UB_ROUTECACHE=0 UB_PROXY="$p" L0_TIMEOUT=5 timeout 60 "$@" 2>/dev/null); }
+pxm() { local p="$1"; shift; (cd "$MK" && env -u HTTPS_PROXY -u https_proxy -u NO_PROXY -u no_proxy UB_ROUTECACHE=0 UB_PROXY="$p" MUSE_ULTRA_RELAY=0 MUSE_ULTRA_STATE_DIR="$T/mock-state" timeout 60 "$@" 2>/dev/null); }
+HP="http://127.0.0.1:$PXPORT"
+PXU="https://ub-proxy-test.invalid/page"
+
+pxstart 403
+P=$(px "$HP" ./fetch.sh "$PXU" | grep '^%%CHAIN%%')
+check "proxy CONNECT 403 is F-PROXY, not F-NET" 'status=fail code=F-PROXY' "$P"
+check "F-PROXY names the proxy's answer" 'proxy_status=403' "$P"
+check "proxy probe reads a CONNECT refusal" '403' "$(px "$HP" python3 -I "$T/proxyprobe.py" "$HP" "$PXU")"
+CP=$(px "$HP" ./chain.sh read "$PXU"); CPRC=$?
+check "chain stops after an L0 proxy refusal" 'final lane=L0 status=fail code=F-PROXY path=L0:F-PROXY>L1:skip(F-PROXY)' "$CP"
+check "chain proxy refusal hands to L2 with the status" 'next_action=L2 proxy_status=403' "$CP"
+check "chain proxy refusal exits 3" 'rc=3' "rc=$CPRC"
+check "chain with UB_L1_AFTER_PROXY=1 still tries L1" 'path=L0:F-PROXY>L1:ok' "$(UB_L1_AFTER_PROXY=1 pxm "$HP" ./chain.sh read "$PXU" | grep '^%%CHAIN%%')"
+# route cache: F-PROXY is kept 60s, and a cached refusal skips both lanes
+(cd "$T" && rm -f route-cache.json && env -u HTTPS_PROXY -u https_proxy -u NO_PROXY -u no_proxy UB_PROXY="$HP" L0_TIMEOUT=5 timeout 60 ./chain.sh read "$PXU" >/dev/null 2>&1)
+check "route cache keeps an L0 F-PROXY" 'l0=F-PROXY' "$(cd "$T" && python3 routecache.py get ub-proxy-test.invalid)"
+check "cached proxy refusal skips both lanes" 'path=L0:skip(F-PROXY)>L1:skip(F-PROXY)' "$(cd "$T" && env -u HTTPS_PROXY -u https_proxy -u NO_PROXY -u no_proxy UB_PROXY="$HP" timeout 60 ./chain.sh read "$PXU" 2>/dev/null)"
+(cd "$T" && python3 - <<'PYEOF'
+import json, time
+d = json.load(open('route-cache.json')); d['ub-proxy-test.invalid']['l0']['ts'] = time.time() - 61
+json.dump(d, open('route-cache.json', 'w'))
+PYEOF
+)
+check "F-PROXY expires from the route cache after 60s" 'l0=-' "$(cd "$T" && python3 routecache.py get ub-proxy-test.invalid)"
+rm -f "$T/route-cache.json"
+# L1 (mock browser): Chrome's tunnel error is asked back of the proxy
+MP=$(MOCK_NAV=tunnel pxm "$HP" ./run.sh read "$PXU" | grep '^%%CHAIN%%')
+check "L1 tunnel refusal is F-PROXY" 'status=fail code=F-PROXY' "$MP"
+check "L1 F-PROXY carries the proxy's answer" 'proxy_status=403' "$MP"
+check "L1 F-PROXY keeps the browser's error code" 'nav_error=net::ERR_TUNNEL_CONNECTION_FAILED' "$MP"
+check "L1 open tunnel refusal is F-PROXY" 'code=F-PROXY' "$(MOCK_NAV=tunnel pxm "$HP" ./run.sh open "$PXU" | grep '^%%CHAIN%%')"
+check "L1 lean read tunnel refusal is F-PROXY" 'code=F-PROXY' "$(MOCK_NAV=tunnel pxm "$HP" ./run.sh read --lean "$PXU" | grep '^%%CHAIN%%')"
+check "L1 fp read tunnel refusal is F-PROXY" 'code=F-PROXY' "$(MOCK_NAV=tunnel pxm "$HP" ./run.sh read --fp "$PXU" | grep '^%%CHAIN%%')"
+check "pdf tunnel refusal is F-PROXY" 'code=F-PROXY' "$(MOCK_NAV=tunnel pxm "$HP" ./pdf.sh "$PXU" "$T/px.pdf" | grep '^%%CHAIN%%')"
+CO=$(MOCK_NAV=tunnel pxm "$HP" ./chain.sh open "$PXU")
+check "chain open carries F-PROXY and the status" 'code=F-PROXY path=L1:F-PROXY' "$CO"
+check "chain open final line names the proxy answer" 'proxy_status=403' "$CO"
+check "L1 refused connection behind a proxy stays F-NET" 'code=F-NET' "$(MOCK_NAV=neterr pxm "$HP" ./run.sh read "$PXU" | grep '^%%CHAIN%%')"
+pxstop
+check "L1 tunnel error with no proxy to ask is still F-PROXY" 'code=F-PROXY' "$(MOCK_NAV=tunnel mk ./run.sh read "$PXU" | grep '^%%CHAIN%%')"
+check "proxy probe prints nothing when the proxy is down" 'empty' "$(R=$(px "$HP" python3 -I "$T/proxyprobe.py" "$HP" "$PXU"); [ -z "$R" ] && echo empty || echo "got:$R")"
+
+pxstart 407
+P=$(px "$HP" ./fetch.sh "$PXU" | grep '^%%CHAIN%%')
+check "proxy asking for credentials is F-PROXY" 'code=F-PROXY' "$P"
+check "proxy credentials answer is named" 'proxy_status=407' "$P"
+P=$(px "$HP" ./fetch.sh "http://ub-proxy-test.invalid/page" | grep '^%%CHAIN%%')
+check "plain http 407 from the proxy is F-PROXY" 'code=F-PROXY' "$P"
+check "plain http 407 keeps http=407" 'http=407 proxy_status=407' "$P"
+pxstop
+
+pxstart 502
+P=$(px "$HP" ./fetch.sh "$PXU" | grep '^%%CHAIN%%')
+check "proxy failing upstream (CONNECT 502) stays F-NET" 'code=F-NET' "$P"
+check "F-NET names the proxy's 502" 'proxy_status=502' "$P"
+check "L1 tunnel error with a 502 proxy is F-NET" 'code=F-NET' "$(MOCK_NAV=tunnel pxm "$HP" ./run.sh read "$PXU" | grep '^%%CHAIN%%')"
+check "chain does not skip L1 after a proxy 502" 'path=L0:F-NET>L1:' "$(pxm "$HP" ./chain.sh read "$PXU" | grep '^%%CHAIN%%')"
+pxstop
+
+# fast.mjs speaks http proxies itself: same verdicts as fetch.sh
+FP="$T/fast-px"
+for S in 403 407 502; do
+  pxstart "$S"
+  fpx() { (cd "$T" && env -u HTTPS_PROXY -u https_proxy -u NO_PROXY -u no_proxy MUSE_ULTRA_STATE_DIR="$FP" UB_ROUTECACHE=0 UB_PROXY="$HP" L0_TIMEOUT=5 timeout 60 "$@" 2>/dev/null); }
+  for u in "$PXU" http://ub-proxy-test.invalid/page; do
+    A=$(fpx ./fetch.sh "$u" | noel); B=$(fpx ./fast.sh l0 "$u" | noel)
+    check "fast L0 equals fetch.sh, proxy $S: $u" 'same' "$([ "$A" = "$B" ] && echo same || echo "differ: $A | $B")"
+  done
+  fpx ./fast.sh stop >/dev/null
+  pxstop
+done
+pxstart 403
+check "fast read stops after a proxy refusal" 'path=L0:F-PROXY>L1:skip(F-PROXY)' "$(fpx ./fast.sh read "$PXU")"
+fpx ./fast.sh stop >/dev/null
+pxstop
+
+# socks5: reply 2 (not allowed by ruleset) is a refusal; reply 5 is the network
+fuser -k "$PXSOCKS/tcp" 2>/dev/null || true
+(cd "$T" && nohup python3 -I "$HERE/socks5.py" "$PXSOCKS" "$T/pxsocks.log" > "$T/pxsocks.out" 2>&1 & echo $! > "$T/pxsocks.pid")
+for i in $(seq 1 20); do (exec 3<>"/dev/tcp/127.0.0.1/$PXSOCKS") 2>/dev/null && break; sleep 0.25; done
+SP="socks5://127.0.0.1:$PXSOCKS"
+P=$(px "$SP" ./fetch.sh "http://x.blocked.invalid:$PORT/public" | grep '^%%CHAIN%%')
+check "socks5 ruleset refusal is F-PROXY" 'code=F-PROXY' "$P"
+check "socks5 refusal names the reply" 'proxy_status=socks5:2' "$P"
+check "socks5 refused connection stays F-NET" 'code=F-NET' "$(px "$SP" ./fetch.sh "http://ub-socks-test.invalid:$((PORT + 50))/x" | grep '^%%CHAIN%%')"
+check "socks5 allowed host still reads" 'status=ok' "$(px "$SP" ./fetch.sh "http://ub-socks-test.invalid:$PORT/public" | grep '^%%CHAIN%%')"
+check "proxy probe reads a socks5 refusal" 'socks5:2' "$(px "$SP" python3 -I "$T/proxyprobe.py" "$SP" "http://x.blocked.invalid:$PORT/")"
+check "proxy probe reads a socks5 allow" 'socks5:0' "$(px "$SP" python3 -I "$T/proxyprobe.py" "$SP" "http://ub-socks-test.invalid:$PORT/")"
+kill "$(cat "$T/pxsocks.pid")" 2>/dev/null || true
+fuser -k "$PXSOCKS/tcp" 2>/dev/null || true
+# no proxy at all: a refused port is the network
+P=$(cd "$T" && env -u HTTPS_PROXY -u https_proxy UB_ROUTECACHE=0 ./fetch.sh "http://127.0.0.1:$((PORT + 50))/x" 2>/dev/null | grep '^%%CHAIN%%')
+check "direct refused connection stays F-NET" 'code=F-NET' "$P"
+check "direct refused connection has no proxy_status" 'none' "$(printf '%s' "$P" | grep -q proxy_status && echo has || echo none)"
+
 if [ "${UB_TEST_SKIP_L1:-}" != "1" ]; then
   check "001 L1 long doc stays ok"        'status=ok'   "$(l1 longdoc)"
   check "001 L1 challenge is F-BOT"       'code=F-BOT'  "$(l1 challenge)"

@@ -107,7 +107,7 @@ class TunnelAgent extends HttpsAgent {
     const req = httpRequest({ host: proxy.host, port: proxy.port, method: 'CONNECT', path: `${opts.host}:${opts.port}`,
       headers: { host: `${opts.host}:${opts.port}`, ...(proxy.auth ? { 'proxy-authorization': proxy.auth } : {}) }, agent: false });
     req.once('connect', (res, socket) => {
-      if (res.statusCode !== 200) { socket.destroy(); const e = new Error(`proxy CONNECT ${res.statusCode}`); e.code = 'EPROXY'; return cb(e); }
+      if (res.statusCode !== 200) { socket.destroy(); const e = new Error(`proxy CONNECT ${res.statusCode}`); e.code = 'EPROXY'; e.proxyStatus = res.statusCode; return cb(e); }
       const sni = /^[\d.]+$|:/.test(opts.host) ? undefined : (opts.servername || opts.host);
       const tls = tlsConnect({ socket, host: opts.host, servername: sni, ALPNProtocols: ['http/1.1'] });
       tls.once('secureConnect', () => cb(null, tls));
@@ -172,6 +172,8 @@ async function curlLike(url) {
     return { rc: 47 };
   } catch (e) {
     if (ac.signal.aborted) return { rc: 28, err: 'timeout' };
+    // curl's exit 56 + %{http_connect}: the proxy answered CONNECT with an error.
+    if (e && e.code === 'EPROXY') return { rc: 56, proxyStatus: e.proxyStatus, err: String(e.message) };
     return { rc: 7, err: String(e && e.message || e) };
   } finally { clearTimeout(timer); }
 }
@@ -228,7 +230,7 @@ const h2t = (body, charset, raw) => POOL.reduce((a, b) => (b.load < a.load ? b :
 // --- route cache / rate window: read here, written by their own tools ---
 function routeGet(domain) {
   if (CFG.UB_ROUTECACHE === '0') return { l0: '-', l1: '-' };
-  const TTL = { ok: 7 * 86400, 'F-IP': 7 * 86400, 'F-BOT': 7 * 86400, 'F-AUTH': 86400, 'F-NET': 60, 'F-TIMEOUT': 120 };
+  const TTL = { ok: 7 * 86400, 'F-IP': 7 * 86400, 'F-BOT': 7 * 86400, 'F-AUTH': 86400, 'F-NET': 60, 'F-PROXY': 60, 'F-TIMEOUT': 120 };
   try {
     const ent = JSON.parse(readFileSync(join(HERE, 'route-cache.json'), 'utf8'))[domain] || {};
     const now = Date.now() / 1000;
@@ -294,10 +296,20 @@ async function l0(url, t0) {
   }
   let r = await curlLike(url);
   const noteRate = async (ms, raMs) => { if (host) await ratewin('note', host, ms); extra += ` rate_window=1 window_ms=${ms}`; if (raMs > 0) extra += ` retry_after_ms=${raMs} ra_src=header`; };
-  if (r.rc !== 0) return out('fail', r.rc === 28 ? 'F-TIMEOUT' : 'F-NET', 0, '000');
+  // Same mapping as fetch.sh's fail_transport (ub_proxy_verdict): a 4xx
+  // CONNECT answer is the proxy refusing (F-PROXY), 5xx is the proxy
+  // failing upstream (F-NET); proxy_status= names it either way.
+  const transport = (r) => {
+    const ps = r.proxyStatus;
+    if (ps >= 400 && ps < 500) { extra += ` proxy_status=${ps}`; return out('fail', 'F-PROXY', 0, '000'); }
+    if (ps >= 500 && ps < 600) { extra += ` proxy_status=${ps}`; return out('fail', 'F-NET', 0, '000'); }
+    return out('fail', r.rc === 28 ? 'F-TIMEOUT' : 'F-NET', 0, '000');
+  };
+  if (r.rc !== 0) return transport(r);
   effUrl = r.effUrl;
   let http = String(r.status);
   let raMs = retryAfterMs(r.hops);
+  if (http === '407') { extra += ' proxy_status=407'; return out('fail', 'F-PROXY', 0, http); }
   if (http === '401') return out('fail', 'F-AUTH', 0, http);
   if (http === '403') return out('fail', 'F-IP', 0, http);
   if (['429', '408', '425'].includes(http)) {
@@ -308,7 +320,7 @@ async function l0(url, t0) {
       await new Promise(res => setTimeout(res, raMs));
       r = await curlLike(url);
       extra += ` rate_retry=1 tries=2 wait_ms=${waitMs}`;
-      if (r.rc !== 0) return out('fail', r.rc === 28 ? 'F-TIMEOUT' : 'F-NET', 0, '000');
+      if (r.rc !== 0) return transport(r);
       effUrl = r.effUrl; http = String(r.status); raMs = retryAfterMs(r.hops);
       if (['429', '408', '425'].includes(http)) return out('fail', 'F-RATE', 0, http);
       if (http === '401') return out('fail', 'F-AUTH', 0, http);

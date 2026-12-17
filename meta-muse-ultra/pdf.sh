@@ -142,6 +142,12 @@ if grep -q '^UBPDFNAVFAIL' "$RAW"; then
     result fail F-EMPTY 0; exit 1
   fi
   [ -n "$NE" ] && EXTRA="$EXTRA nav_error=$NE"
+  # Proxy refusal (2026-12-17): same verdict as run.sh's read lane.
+  PROXYV=""; [ -n "$NE" ] && PROXYV=$(ub_nav_proxy_verdict "$NE" "$URL" || true)
+  if [ -n "$PROXYV" ]; then
+    [ "${PROXYV#* }" != "-" ] && EXTRA="$EXTRA proxy_status=${PROXYV#* }"
+    result fail "${PROXYV%% *}" 0; exit 1
+  fi
   result fail F-NET 0; exit 1
 fi
 if grep -q '^UBPDFHTTPFAIL' "$RAW"; then

@@ -107,7 +107,8 @@ Every lane ends its output with one structured line:
 | F-BOT | captcha / bot-check markers | move down; stop if the last lane also fails |
 | F-EMPTY | extracted text below a minimum length | one in-lane retry with a different extraction strategy, then move down |
 | F-TIMEOUT | lane time budget exceeded (L0: 20 s, L1: 60 s) | move down |
-| F-NET | connection or proxy errors | move down |
+| F-NET | connection errors: DNS, refused, reset, no route; also a proxy that tried and failed upstream (CONNECT 5xx, shown as `proxy_status=`) | move down |
+| F-PROXY | the egress proxy refused the domain: CONNECT 403/other 4xx, 407 (credentials wanted), socks5 "not allowed by ruleset"; `proxy_status=` names the answer | skip the browser lane (it uses the same proxy) and move to L2; `UB_L1_AFTER_PROXY=1` tries L1 anyway |
 | F-AUTH | a login wall was detected | leave the chain; use a browser that holds the session |
 
 Rules: at most one retry per lane, and only with a different strategy; the

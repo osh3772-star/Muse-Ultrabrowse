@@ -96,9 +96,11 @@ fi
 
 fetch_once() {
   HTTPOUT=$(curl -sS "${CURL_PROXY[@]}" -A "$UA" -L --max-time "$MAXTIME" \
-    -D "$HDRS" -o "$HTML" -w '%{http_code} %{url_effective}' "$URL" 2>"$CERR")
+    -D "$HDRS" -o "$HTML" -w '%{http_code} %{http_connect} %{url_effective}' "$URL" 2>"$CERR")
   RC=$?
   HTTP="${HTTPOUT%% *}"
+  HTTPOUT="${HTTPOUT#* }"
+  PCONN="${HTTPOUT%% *}"   # the proxy's answer to CONNECT (000: none)
   EFFURL="${HTTPOUT#* }"
   # Last Retry-After header wins (redirect chains repeat header blocks);
   # value is delta-seconds or an HTTP date.
@@ -133,11 +135,27 @@ note_rate_window() { # ms
   [ "${RA_MS:-0}" -gt 0 ] 2>/dev/null && EXTRA="$EXTRA retry_after_ms=$RA_MS ra_src=header"
 }
 
+# Transport failure (no HTTP answer from the site). F-PROXY when the
+# egress proxy itself refused the tunnel (see ub_proxy_verdict in
+# ub-config.sh); F-TIMEOUT on curl's deadline; F-NET for the rest.
+fail_transport() {
+  local v
+  if v=$(ub_proxy_verdict "$RC" "$PCONN" "$CERR"); then
+    EXTRA="$EXTRA proxy_status=${v#* }"
+    result fail "${v%% *}" 0 000
+  elif [ $RC -eq 28 ]; then result fail F-TIMEOUT 0 000
+  else result fail F-NET 0 000; fi
+}
 fetch_once
 if [ $RC -ne 0 ]; then
-  if [ $RC -eq 28 ]; then result fail F-TIMEOUT 0 000; else result fail F-NET 0 000; fi
+  fail_transport
   cat "$CERR" >&2
   exit 1
+fi
+# 407 is only ever sent by a proxy (plain http:// through it): F-PROXY.
+if [ "$HTTP" = "407" ]; then
+  EXTRA="$EXTRA proxy_status=407"
+  result fail F-PROXY 0 "$HTTP"; exit 1
 fi
 if [ "$HTTP" = "401" ]; then
   result fail F-AUTH 0 "$HTTP"; exit 1
@@ -159,7 +177,7 @@ case "$HTTP" in
       fetch_once
       EXTRA="$EXTRA rate_retry=1 tries=2 wait_ms=$WAIT_MS"
       if [ $RC -ne 0 ]; then
-        if [ $RC -eq 28 ]; then result fail F-TIMEOUT 0 000; else result fail F-NET 0 000; fi
+        fail_transport
         exit 1
       fi
       case "$HTTP" in

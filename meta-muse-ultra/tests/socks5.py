@@ -7,7 +7,9 @@ logged as "domain <name> <port>" or "ipv4 <addr> <port>", so a test can see
 whether the client sent the NAME (socks5h behaviour) or resolved it
 locally first (socks5 behaviour). Names ending in .invalid resolve only
 here, to 127.0.0.1 — the stand-in for a proxy that can reach names the
-client's own resolver cannot.
+client's own resolver cannot. Names ending in .blocked.invalid are refused
+with reply 2 ("connection not allowed by ruleset"): the stand-in for a
+proxy whose rules block a domain (F-PROXY, 2026-12-17).
 """
 import socket
 import socketserver
@@ -77,6 +79,9 @@ class H(socketserver.BaseRequestHandler):
             log("%s %s %d" % (kind, host, port))
             if cmd != 1:
                 c.sendall(b"\x05\x07\x00\x01" + b"\x00" * 6)
+                return
+            if host.endswith(".blocked.invalid"):
+                c.sendall(b"\x05\x02\x00\x01" + b"\x00" * 6)
                 return
             target = "127.0.0.1" if host.endswith(".invalid") else host
             try:

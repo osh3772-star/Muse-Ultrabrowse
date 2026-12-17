@@ -13,7 +13,8 @@
 #
 # TTL policy (seconds): ok / F-IP / F-BOT are treated as durable route facts
 # (7d). F-AUTH gets 24h (a session may appear later). Transient codes expire
-# fast: F-NET 60s, F-TIMEOUT 120s, anything else 300s. F-EMPTY is a property
+# fast: F-NET and F-PROXY 60s (a proxy rule can be changed at any time),
+# F-TIMEOUT 120s, anything else 300s. F-EMPTY is a property
 # of one page (an SPA shell), not of the domain, so it is never stored.
 # UB_ROUTECACHE=0 disables the cache entirely (get -> "-", set -> no-op).
 # Writes hold an flock around the whole read-modify-write and use a
@@ -30,7 +31,7 @@ CACHE = os.path.join(HERE, "route-cache.json")
 LOCK = CACHE + ".lock"
 
 TTL = {"ok": 7 * 24 * 3600, "F-IP": 7 * 24 * 3600, "F-BOT": 7 * 24 * 3600,
-       "F-AUTH": 24 * 3600, "F-NET": 60, "F-TIMEOUT": 120}
+       "F-AUTH": 24 * 3600, "F-NET": 60, "F-PROXY": 60, "F-TIMEOUT": 120}
 TTL_DEFAULT = 300
 # F-HTTP / F-TYPE describe one URL, F-SETUP this machine, F-RATE a
 # window ratewin.py already carries: none is a fact about the domain's route.

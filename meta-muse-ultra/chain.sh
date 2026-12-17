@@ -137,6 +137,7 @@ if [ "$MODE" = "open" ]; then
   # ratewin store carries it, routecache must not.
   case "${CODE:-}" in F-RATE|F-HTTP) ;; *) setcache l1 "${CODE:-F-NET}" ;; esac
   NE=$(field "$T1" nav_error); [ -n "$NE" ] && FINAL_EXTRA=" nav_error=$NE"
+  PS=$(field "$T1" proxy_status); [ -n "$PS" ] && FINAL_EXTRA="${FINAL_EXTRA:-} proxy_status=$PS"
   fin L1 fail "${CODE:-F-NET}" "L1:${CODE:-F-NET}" 3
 fi
 
@@ -184,10 +185,26 @@ else
   # L1 still gets its try, but the route cache must not learn it.
   case "${CODE:-}" in F-DETECT|F-RATE|F-HTTP) ;; *) setcache l0 "${CODE:-F-NET}" ;; esac
   PATHREC="L0:${CODE:-F-NET}"
+  # F-PROXY (2026-12-17): the egress proxy refused the domain. L1's
+  # Chrome goes out through the same proxy (ub-config.sh gives both lanes
+  # UB_PROXY), so starting a browser only repeats the refusal: hand to L2,
+  # which runs elsewhere. UB_L1_AFTER_PROXY=1 tries L1 anyway, for setups
+  # where Chrome has its own way out.
+  if [ "${CODE:-}" = "F-PROXY" ] && [ "${UB_L1_AFTER_PROXY:-0}" != "1" ]; then
+    PS=$(field "$T0" proxy_status); [ -n "$PS" ] && FINAL_EXTRA=" proxy_status=$PS"
+    fin L0 fail F-PROXY "L0:F-PROXY>L1:skip(F-PROXY)" 3
+  fi
 fi
 
 if [ "$L1C" = "F-IP" ] || [ "$L1C" = "F-BOT" ]; then
   fin none fail "$L1C" "$PATHREC>L1:skip($L1C)" 3
+fi
+# A proxy refusal remembered for either lane (60s) skips L1 the same way,
+# but only while L0 was skipped too: an L0 that just went out through the
+# proxy is fresher evidence than the cache.
+case "$PATHREC" in L0:skip*) L0RAN=0 ;; *) L0RAN=1 ;; esac
+if [ "${UB_L1_AFTER_PROXY:-0}" != "1" ] && [ "$L0RAN" = 0 ] && { [ "$L0C" = "F-PROXY" ] || [ "$L1C" = "F-PROXY" ]; }; then
+  fin none fail F-PROXY "$PATHREC>L1:skip(F-PROXY)" 3
 fi
 
 if over_budget; then
@@ -234,4 +251,5 @@ fi
 case "${CODE:-}" in F-RATE|F-HTTP) ;; *) setcache l1 "${CODE:-F-NET}" ;; esac
 # A failed navigation names its cause (DNS, refused, proxy tunnel ...).
 NE=$(field "$T1" nav_error); [ -n "$NE" ] && FINAL_EXTRA=" nav_error=$NE"
+PS=$(field "$T1" proxy_status); [ -n "$PS" ] && FINAL_EXTRA="${FINAL_EXTRA:-} proxy_status=$PS"
 fin L1 fail "${CODE:-F-NET}" "$PATHREC>L1:${CODE:-F-NET}" 3

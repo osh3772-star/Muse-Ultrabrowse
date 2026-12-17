@@ -163,3 +163,60 @@ ub_chrome_full_version() {
   printf '%s\n%s\n' "$v" "$key" > "$cfile.tmp-$$" 2>/dev/null && mv "$cfile.tmp-$$" "$cfile" 2>/dev/null
   printf '%s\n' "$v"
 }
+
+# --- proxy refusal: F-PROXY (2026-12-17) -----------------------------------
+# The egress proxy itself refused the connection: an allowlist or policy
+# turned the domain away (CONNECT answered 403), or the proxy wants
+# credentials (407). That used to read as F-NET, the same as a dead
+# network, so the cause took a manual look. A proxy that answers CONNECT
+# with 5xx did try and failed upstream (DNS, refused, timeout): that stays
+# F-NET, with proxy_status= naming the answer.
+# ub_proxy_verdict <curl rc> <%{http_connect}> <curl stderr file>
+#   prints "<code> <proxy_status>" and returns 0 when the proxy answered;
+#   returns 1 (prints nothing) when curl's failure says nothing about it.
+ub_proxy_verdict() {
+  local rc="$1" pc="${2:-000}" err="${3:-}"
+  case "$pc" in
+    4[0-9][0-9]) echo "F-PROXY $pc"; return 0 ;;
+    5[0-9][0-9]) echo "F-NET $pc"; return 0 ;;
+  esac
+  # curl 97 = proxy handshake failed. SOCKS5 reply 2 is "connection not
+  # allowed by ruleset", the socks form of an allowlist refusal; every
+  # other reply (host unreachable, refused ...) is the network.
+  if [ "$rc" = 97 ] && [ -n "$err" ] && grep -qE "SOCKS5 connection to .*\(2\)" "$err" 2>/dev/null; then
+    echo "F-PROXY socks5:2"; return 0
+  fi
+  return 1
+}
+# ub_proxy_probe <url> — the browser lanes only see Chrome's
+# net::ERR_TUNNEL_CONNECTION_FAILED, which covers every non-200 CONNECT
+# answer. Ask the proxy once more (CONNECT only, nothing reaches the site)
+# and print what it answered: 403, 407, 502 ..., socks5:<reply>, 200, or
+# nothing when there is no proxy for this URL or it cannot be asked.
+ub_proxy_probe() {
+  local p="${UB_PROXY_FOR_CURL:-$UB_PROXY}"
+  [ -n "$p" ] || return 1
+  python3 "$HERE/proxyprobe.py" "$p" "$1" "${UB_PROXY_PROBE_TIMEOUT:-3}" 2>/dev/null
+}
+# ub_nav_proxy_verdict <nav_error> <url> — maps a browser navigation error
+# to "<code> <proxy_status>" (same output as ub_proxy_verdict), or returns 1
+# when the error is not about the proxy.
+ub_nav_proxy_verdict() {
+  local ne="$1" st=""
+  case "$ne" in
+    net::ERR_TUNNEL_CONNECTION_FAILED|net::ERR_PROXY_AUTH_REQUESTED|net::ERR_PROXY_AUTH_UNSUPPORTED|net::ERR_PROXY_AUTH_REQUESTED_WITH_NO_CONNECTION|net::ERR_SOCKS_CONNECTION_FAILED) ;;
+    *) return 1 ;;
+  esac
+  st=$(ub_proxy_probe "$2" || true)
+  case "$st" in
+    4[0-9][0-9]|socks5:2) echo "F-PROXY $st"; return 0 ;;
+    5[0-9][0-9]|socks5:*) echo "F-NET $st"; return 0 ;;
+  esac
+  # The probe could not say (no proxy configured here, the refusal did not
+  # repeat, the proxy is https:// ...). Chrome's own word decides: a tunnel
+  # or auth error is the proxy's answer; a generic socks failure is not.
+  case "$ne" in
+    net::ERR_SOCKS_CONNECTION_FAILED) return 1 ;;
+    *) echo "F-PROXY -"; return 0 ;;
+  esac
+}

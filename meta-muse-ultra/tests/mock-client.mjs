@@ -14,6 +14,10 @@
 //                                  if it fails it, navigate answers
 //                                  ERR_BLOCKED_BY_CLIENT (round 2)
 //   MOCK_CTYPE=<mime>              document.contentType (default text/html)
+//   MOCK_NAV=tunnel                Page.navigate answers
+//                                  net::ERR_TUNNEL_CONNECTION_FAILED, what
+//                                  Chrome reports when the proxy refuses
+//                                  the CONNECT (2026-12-17, F-PROXY)
 // Called with arguments (--stop, --ping ...) it does nothing and exits 0.
 import { readFileSync } from 'node:fs';
 
@@ -23,7 +27,7 @@ const NAV = process.env.MOCK_NAV || 'ok';
 const RENDER_MS = Number(process.env.MOCK_RENDER_MS || 0);
 const STATUS = Number(process.env.MOCK_STATUS || 200);
 const TEXT = process.env.MOCK_TEXT || ('Late rendered article text. '.repeat(20)).trim();
-const ERRTEXT = 'net::ERR_CONNECTION_REFUSED';
+const ERRTEXT = NAV === 'tunnel' ? 'net::ERR_TUNNEL_CONNECTION_FAILED' : 'net::ERR_CONNECTION_REFUSED';
 const CTYPE = process.env.MOCK_CTYPE || 'text/html';
 let fetchPolicy = null;
 const ERRPAGE = 'This site can’t be reached 127.0.0.1 refused to connect. Try: Checking the connection Checking the proxy and the firewall ERR_CONNECTION_REFUSED Reload Details';
@@ -51,7 +55,7 @@ function navigate(url) {
     href = 'chrome-error://chromewebdata/';
     return { errorText: 'net::ERR_BLOCKED_BY_CLIENT' };
   }
-  if (NAV === 'neterr' || NAV === 'chromeerr') { href = 'chrome-error://chromewebdata/'; return NAV === 'neterr' ? { errorText: ERRTEXT } : { frameId: 'f' }; }
+  if (NAV === 'neterr' || NAV === 'tunnel' || NAV === 'chromeerr') { href = 'chrome-error://chromewebdata/'; return NAV === 'chromeerr' ? { frameId: 'f' } : { errorText: ERRTEXT }; }
   href = url;
   return { frameId: 'f' };
 }
